@@ -86,7 +86,9 @@ private:
     PartitionMover::MoveWorker* m_resumeWorker{nullptr};
     // Bảng "chương trình/dịch vụ đang giữ ổ" (v1.33.0): tên + dịch vụ, PID, đang giữ gì, nút Dừng từng dòng + Dừng tất cả.
     QFrame* m_holdersPanel{nullptr};
-    QLabel* m_holdersLabel{nullptr};
+    QLabel* m_holdersLabel{nullptr};       // tóm tắt NGẮN (1-3 dòng)
+    QLabel* m_holdersDetail{nullptr};      // chi tiết dài (driver lọc, số tệp đã kiểm, tiến trình không đọc được...) - ẩn tới khi bấm "Chi tiết"
+    QPushButton* m_detailToggle{nullptr};
     QTableWidget* m_holdersTable{nullptr};
     QPushButton* m_holdersBtn{nullptr};
     QPushButton* m_rescanBtn{nullptr};

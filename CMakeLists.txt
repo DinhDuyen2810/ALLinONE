@@ -314,9 +314,13 @@ add_library(diskcleanup_core STATIC
     src/tools/diskcleanup/engine/CleanupSystem.cpp
     src/tools/diskcleanup/engine/VolumeHolders.h
     src/tools/diskcleanup/engine/VolumeHolders.cpp
+    src/tools/diskcleanup/engine/AppInventory.h
+    src/tools/diskcleanup/engine/AppInventory.cpp
+    src/tools/diskcleanup/engine/AppScanner.h
+    src/tools/diskcleanup/engine/AppScanner.cpp
 )
 target_include_directories(diskcleanup_core PUBLIC src)
-target_link_libraries(diskcleanup_core PUBLIC Qt6::Core shell32 advapi32 psapi ole32 core_shared)
+target_link_libraries(diskcleanup_core PUBLIC Qt6::Core shell32 shlwapi advapi32 psapi ole32 version core_shared)
 
 # ---- Kiểm thử lõi Disk Cleanup: cmake --build build --target diskcleanup_tests ----
 add_executable(diskcleanup_tests EXCLUDE_FROM_ALL tests/diskcleanup_tests.cpp)
@@ -330,13 +334,17 @@ target_link_libraries(partition_move_tests PRIVATE diskcleanup_core)
 add_executable(partition_move_real_check EXCLUDE_FROM_ALL tests/partition_move_real_check.cpp)
 target_link_libraries(partition_move_real_check PRIVATE diskcleanup_core)
 
+# ---- KIỂM TRA TAY CHỈ ĐỌC: liệt kê ứng dụng thật + ứng dụng đã xóa còn sót tệp - xem đầu tests/app_inventory_real_check.cpp ----
+add_executable(app_inventory_real_check EXCLUDE_FROM_ALL tests/app_inventory_real_check.cpp)
+target_link_libraries(app_inventory_real_check PRIVATE diskcleanup_core)
+
 # ---- Giao diện Disk Cleanup ----
 add_library(diskcleanup_ui STATIC
     src/tools/diskcleanup/DiskUiStyle.h
     src/tools/diskcleanup/CleanupTab.h
     src/tools/diskcleanup/CleanupTab.cpp
-    src/tools/diskcleanup/LargeFilesTab.h
-    src/tools/diskcleanup/LargeFilesTab.cpp
+    src/tools/diskcleanup/AppsTab.h
+    src/tools/diskcleanup/AppsTab.cpp
     src/tools/diskcleanup/DuplicateFilesTab.h
     src/tools/diskcleanup/DuplicateFilesTab.cpp
     src/tools/diskcleanup/DiskMapWidget.h

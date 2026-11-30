@@ -1,5 +1,5 @@
 // Kiểm thử "khói" cho giao diện Disk Cleanup: dựng cửa sổ, không crash, các widget chính tồn tại.
-// KHÔNG bấm nút Quét thật ở CleanupTab/LargeFilesTab/DuplicateFilesTab: hạng mục dọn dẹp trỏ vào
+// KHÔNG bấm nút Quét thật ở CleanupTab/AppsTab/DuplicateFilesTab: hạng mục dọn dẹp trỏ vào
 // %TEMP%/%WINDIR% thật và "Tìm tệp lớn"/"Tìm tệp trùng lặp" cần người dùng chọn thư mục trước - đụng
 // vào hệ thống thật của máy build, không phù hợp cho test tự động (giống nguyên tắc đã áp dụng cho
 // wifi_ui_tests: quét/kết nối thật phải tự kiểm tra tay). PartitionTab thì khác: liệt kê phân vùng
@@ -16,10 +16,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFrame>
+#include <QHeaderView>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMouseEvent>
+#include <QPlainTextEdit>
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
@@ -41,6 +43,7 @@
 
 #include "core/AppPaths.h"
 
+#include "tools/diskcleanup/AppsTab.h"
 #include "tools/diskcleanup/CleanupTab.h"
 #include "tools/diskcleanup/DiskCleanupWindow.h"
 #include "tools/diskcleanup/DiskMapWidget.h"
@@ -48,7 +51,6 @@
 #include "tools/diskcleanup/DuplicateFilesTab.h"
 #include "tools/diskcleanup/FolderTreeModel.h"
 #include "tools/diskcleanup/FolderTreeTab.h"
-#include "tools/diskcleanup/LargeFilesTab.h"
 #include "tools/diskcleanup/PartitionRunWindow.h"
 #include "tools/diskcleanup/PartitionTab.h"
 #include "tools/diskcleanup/engine/PartitionMover.h"
@@ -105,12 +107,120 @@ int main(int argc, char** argv)
 
     if (tabs) { tabs->setCurrentIndex(1); app.processEvents(); }
 
-    auto* largeFilesTab = win.findChild<LargeFilesTab*>();
-    CHECK(largeFilesTab != nullptr);
-    if (largeFilesTab)
+    // v1.34.0: tab "Tìm tệp lớn" đã thay bằng tab "Ứng dụng" (danh sách ứng dụng + ứng dụng đã xóa còn sót tệp).
+    CHECK(tabs && tabs->tabText(1).contains("Ứng dụng"));
+    for (int i = 0; tabs && i < tabs->count(); ++i)
+        CHECK(!tabs->tabText(i).contains("tệp lớn"));
+    auto* appsTab = win.findChild<AppsTab*>();
+    CHECK(appsTab != nullptr);
+    if (appsTab)
     {
-        auto* table = largeFilesTab->findChild<QTableWidget*>();
-        CHECK(table != nullptr && table->rowCount() == 0);
+        auto* table = appsTab->findChild<QTableWidget*>("appsTable");
+        CHECK(table != nullptr && table->rowCount() == 0 && table->columnCount() == 7); // chưa quét thật (quét đọc registry/duyệt AppData - không bấm trong test)
+        auto* filter = appsTab->findChild<QComboBox*>("appsFilterCombo");
+        auto* search = appsTab->findChild<QLineEdit*>("appsSearchEdit");
+        auto* sysCheck = appsTab->findChild<QCheckBox*>("appsSystemCheck");
+        auto* detail = appsTab->findChild<QPlainTextEdit*>("appsDetail");
+        auto* delBtn = appsTab->findChild<QPushButton*>("appsDeleteButton");
+        auto* openBtn = appsTab->findChild<QPushButton*>("appsOpenFolderButton");
+        auto* copyBtn = appsTab->findChild<QPushButton*>("appsCopyPathButton");
+        auto* stopBtn = appsTab->findChild<QPushButton*>("appsStopButton");
+        auto* scanBtn = appsTab->findChild<QPushButton*>("appsScanButton");
+        CHECK(filter && search && sysCheck && detail && delBtn && openBtn && copyBtn && stopBtn && scanBtn);
+        if (table && filter && search && sysCheck && detail && delBtn && openBtn && copyBtn && stopBtn && scanBtn)
+        {
+            CHECK(!delBtn->isEnabled() && !openBtn->isEnabled() && !copyBtn->isEnabled() && !appsTab->isScanningNow());
+            CHECK(scanBtn->isVisibleTo(appsTab) && !stopBtn->isVisibleTo(appsTab));
+            using namespace AppInventory;
+            InstalledApp git;
+            git.id = "a1";
+            git.name = "Git";
+            git.publisher = "The Git Development Community";
+            git.version = "2.51.1";
+            git.installLocation = "C:/Program Files/Git";
+            git.sizeBytes = 300LL * 1024 * 1024;
+            git.sizeMeasured = true;
+            InstalledApp broken;
+            broken.id = "a2";
+            broken.name = "Ghost Editor";
+            broken.status = Status::BrokenEntry;
+            broken.note = "Thư mục cài đặt không còn";
+            InstalledApp portable;
+            portable.id = "a3";
+            portable.name = "Portable Foo";
+            portable.status = Status::Unregistered;
+            portable.source = Source::Unregistered;
+            portable.installLocation = "Z:/khong_ton_tai/PortableFoo";
+            InstalledApp sys;
+            sys.id = "a4";
+            sys.name = "Microsoft Visual C++ Redistributable";
+            sys.systemComponent = true;
+            LeftoverApp lo1, lo2;
+            lo1.name = "Removed Studio";
+            lo1.publisher = "Studio Corp";
+            lo1.confidence = 2;
+            lo1.identifiedBy = "tệp chạy còn lại";
+            lo1.folders = {LeftoverFolder{"Z:/khong_ton_tai/AppData/Local/RemovedStudio", "AppData\\Local", 5000000, 40, 0, 0},
+                           LeftoverFolder{"Z:/khong_ton_tai/AppData/Roaming/RemovedStudio", "AppData\\Roaming", 1000, 2, 0, 0}};
+            lo1.evidence = {"Còn thư mục Z:\\khong_ton_tai\\RemovedStudio"};
+            lo2.name = "TinyData";
+            lo2.folders = {LeftoverFolder{"Z:/khong_ton_tai/AppData/Local/TinyData", "AppData\\Local", 100, 1, 0, 1}};
+            appsTab->setDataForTest({git, broken, portable, sys}, {lo1, lo2}); // đúng thứ tự engine trả: lớn nhất trước
+            app.processEvents();
+            // Mặc định ẩn thành phần hệ thống: 2 phần sót + 3 ứng dụng = 5 dòng; phần sót (xếp hạng 0) nằm TRÊN CÙNG, lớn nhất trước
+            CHECK(appsTab->visibleRowCount() == 5);
+            CHECK(table->item(0, 0)->text() == "Removed Studio" && table->item(1, 0)->text() == "TinyData");
+            CHECK(table->item(0, 1)->text().contains("Đã xóa") && table->item(1, 1)->text().contains("Đã xóa"));
+            CHECK(table->item(1, 1)->text().contains("còn tệp chạy")); // TinyData có 1 tệp chạy -> có thể là ứng dụng chạy thẳng
+            CHECK(table->item(2, 1)->text().contains("hỏng")); // Mục gỡ cài đặt hỏng xếp ngay sau phần sót
+            // Lọc theo trạng thái
+            filter->setCurrentIndex(3); // đã xóa còn sót
+            CHECK(appsTab->visibleRowCount() == 2);
+            filter->setCurrentIndex(4); // mục gỡ cài đặt hỏng
+            CHECK(appsTab->visibleRowCount() == 1 && table->item(0, 0)->text() == "Ghost Editor");
+            filter->setCurrentIndex(2); // chạy thẳng
+            CHECK(appsTab->visibleRowCount() == 1 && table->item(0, 0)->text() == "Portable Foo");
+            filter->setCurrentIndex(1); // đang cài
+            CHECK(appsTab->visibleRowCount() == 1 && table->item(0, 0)->text() == "Git");
+            sysCheck->setChecked(true);
+            CHECK(appsTab->visibleRowCount() == 2); // + thành phần hệ thống (trạng thái "đang cài")
+            filter->setCurrentIndex(0);
+            CHECK(appsTab->visibleRowCount() == 6);
+            sysCheck->setChecked(false);
+            // Tìm kiếm theo tên/nhà phát hành/đường dẫn
+            search->setText("studio corp");
+            CHECK(appsTab->visibleRowCount() == 1 && table->item(0, 0)->text() == "Removed Studio");
+            search->setText("RemovedStudio"); // theo đường dẫn thư mục sót
+            CHECK(appsTab->visibleRowCount() == 1);
+            search->setText("khong co gi khop");
+            CHECK(appsTab->visibleRowCount() == 0 && detail->toPlainText().isEmpty());
+            search->clear();
+            CHECK(appsTab->visibleRowCount() == 5);
+
+            // Chọn một phần sót: khung chi tiết nêu rõ nơi còn tệp + bằng chứng; có thể xóa vào Thùng rác (KHÔNG bấm)
+            filter->setCurrentIndex(3);
+            table->selectRow(0);
+            CHECK(table->item(0, 0)->text() == "Removed Studio");
+            const QString d1 = detail->toPlainText();
+            CHECK(d1.contains("ĐÃ XÓA") && d1.contains("Removed Studio") && d1.contains("Studio Corp") && d1.contains("Các nơi còn tệp") && d1.contains("Vì sao biết"));
+            CHECK(d1.contains("RemovedStudio") && d1.contains("độ tin cậy: cao"));
+            CHECK(delBtn->isEnabled() && copyBtn->isEnabled() && !openBtn->isEnabled()); // thư mục thật không tồn tại -> không mở được
+            // Chọn ứng dụng đang cài: KHÔNG có nút xóa phần sót
+            filter->setCurrentIndex(1);
+            table->selectRow(0);
+            CHECK(detail->toPlainText().contains("Git") && detail->toPlainText().contains("2.51.1") && detail->toPlainText().contains("đo thật"));
+            CHECK(!delBtn->isEnabled() && copyBtn->isEnabled());
+            // Mục hỏng: ghi chú giải thích vì sao
+            filter->setCurrentIndex(4);
+            table->selectRow(0);
+            CHECK(detail->toPlainText().contains("Thư mục cài đặt không còn") && !delBtn->isEnabled());
+            // Sắp xếp theo cột (bấm tiêu đề): dung lượng lớn trước
+            filter->setCurrentIndex(0);
+            emit table->horizontalHeader()->sectionClicked(4);
+            CHECK(table->item(0, 0)->text() == "Git"); // 300 MB lớn nhất
+            appsTab->setDataForTest({}, {});
+            CHECK(appsTab->visibleRowCount() == 0 && !delBtn->isEnabled());
+        }
     }
 
     if (tabs) { tabs->setCurrentIndex(2); app.processEvents(); }
@@ -670,6 +780,29 @@ int main(int argc, char** argv)
         w.setQuietForTest(true);
         app.processEvents();
         CHECK(w.startEnabled() && !w.isRunning() && w.startButtonText().contains("Bắt đầu"));
+        // v1.34.0: mô tả kế hoạch GỌN - các bước gộp một dòng, bỏ chú thích trong ngoặc của bước (đủ nội dung ở chú thích khi rê chuột).
+        {
+            PartitionRelocator::Plan longPlan = plan;
+            longPlan.description = "Dời/đổi mép trái ổ D: (đĩa 0, phân vùng 4)\nTHU NHỎ D: từ bên trái: kích thước 117.19 GB → 70.56 GB.\n"
+                                   "Các bước (chạy lần lượt, dừng ngay nếu một bước lỗi):\n  1. Thu nhỏ D: xuống 70.56 GB (Windows, mép phải).\n"
+                                   "  2. CHÉP 70.56 GB dữ liệu của D: sang vị trí mới (chậm: phụ thuộc tốc độ đĩa).";
+            PartitionRunWindow pw(longPlan, 0, QString());
+            pw.setQuietForTest(true); // KHÔNG hiện hộp thoại (sẽ chặn test)
+            auto* planLabel = pw.findChild<QLabel*>("runPlanLabel");
+            CHECK(planLabel != nullptr);
+            if (planLabel)
+            {
+                const QString t = planLabel->text();
+                CHECK(t.contains("Dời/đổi mép trái ổ D: (đĩa 0, phân vùng 4)") && t.contains("THU NHỎ D:"));
+                CHECK(t.count('\n') == 2 && t.contains("Các bước: 1) Thu nhỏ D: xuống 70.56 GB.") && t.contains("2) CHÉP 70.56 GB dữ liệu của D: sang vị trí mới."));
+                CHECK(!t.contains("dừng ngay nếu một bước lỗi") && !t.contains("Windows, mép phải") && planLabel->toolTip() == longPlan.description);
+            }
+            // Thông báo kết quả dài: cửa sổ chỉ hiện dòng đầu rút gọn, đủ nội dung ở chú thích
+            const QString longMsg = QString("Không khóa được ổ D: - ") + QString(400, 'x') + "\nDòng hai.";
+            QMetaObject::invokeMethod(&pw, "onFinished", Qt::DirectConnection, Q_ARG(bool, false), Q_ARG(bool, false), Q_ARG(QString, longMsg), Q_ARG(int, 2));
+            auto* progressLabel = pw.findChild<QLabel*>("runProgressLabel");
+            CHECK(progressLabel && progressLabel->text().size() <= 150 && !progressLabel->text().contains("Dòng hai") && progressLabel->toolTip() == longMsg);
+        }
         auto finished = [&](bool ok, bool resumable, int failedStep) {
             QMetaObject::invokeMethod(&w, "onFinished", Qt::DirectConnection, Q_ARG(bool, ok), Q_ARG(bool, resumable), Q_ARG(QString, QString("thông báo")),
                                       Q_ARG(int, failedStep));
@@ -777,16 +910,30 @@ int main(int argc, char** argv)
             none.filesChecked = 668;
             none.unreadable = {"MsMpEng.exe (PID 3000)"};
             hw.setHoldersForTest(none);
-            CHECK(table && table->rowCount() == 0 && label && label->text().contains("KHÔNG thấy"));
-            CHECK(label && label->text().contains("130704") && label->text().contains("MsMpEng.exe"));
+            CHECK(table && table->rowCount() == 0 && label && label->text().contains("Không thấy"));
+            // v1.34.0: chữ NGẮN - phần dài (số tệp đã kiểm, tiến trình không đọc được, driver lọc) nằm sau nút "Chi tiết", mặc định ẨN.
+            auto* detailLabel = hw.findChild<QLabel*>("runHoldersDetail");
+            auto* detailToggle = hw.findChild<QPushButton*>("runHoldersDetailToggle");
+            CHECK(detailLabel && detailToggle);
+            CHECK(label && label->text().size() < 260 && label->text().count('\n') <= 2);
+            CHECK(detailLabel && detailLabel->text().contains("130704") && detailLabel->text().contains("MsMpEng.exe"));
+            CHECK(detailLabel && !detailLabel->isVisibleTo(&hw) && detailToggle && detailToggle->isVisibleTo(&hw));
+            if (detailToggle)
+            {
+                detailToggle->click();
+                CHECK(detailLabel->isVisibleTo(&hw) && detailToggle->text().contains("Ẩn"));
+                detailToggle->click();
+                CHECK(!detailLabel->isVisibleTo(&hw) && detailToggle->text().contains("Chi tiết"));
+            }
             // v1.33.3: không còn gì dừng được -> chỉ "Buộc tháo ổ" + driver lọc gắn vào ổ kèm giải thích; nút buộc tháo nổi bật (kiểu danger).
             CHECK(label && label->text().contains("Buộc tháo ổ rồi thử lại"));
             auto* forceBtn2 = hw.findChild<QPushButton*>("runForceDismountButton");
             CHECK(forceBtn2 && forceBtn2->styleSheet() == DiskUi::dangerButtonStyle());
             none.filters = {"FsDepends", "WdFilter", "FileInfo"};
             hw.setHoldersForTest(none);
-            CHECK(label && label->text().contains("FsDepends, WdFilter, FileInfo") && label->text().contains("đĩa ảo") &&
-                  label->text().contains("Defender"));
+            CHECK(detailLabel && detailLabel->text().contains("FsDepends, WdFilter, FileInfo") && detailLabel->text().contains("đĩa ảo") &&
+                  detailLabel->text().contains("Defender"));
+            CHECK(label && !label->text().contains("FsDepends")); // phần lớn chữ về driver nằm ở chi tiết, không ở tóm tắt
             hw.setHoldersForTest(onlyCrit); // còn tiến trình hệ thống (không dừng được) -> vẫn nổi bật
             CHECK(forceBtn2 && forceBtn2->styleSheet() == DiskUi::dangerButtonStyle());
             // Thứ nhân Windows / WSL / ổ ảo giữ: nút theo loại (KHÔNG bấm - sẽ tắt WSL/tháo ổ thật).
@@ -826,7 +973,7 @@ int main(int argc, char** argv)
             onlyKernel.elevated = true;
             onlyKernel.holders = {kern};
             hw.setHoldersForTest(onlyKernel);
-            CHECK(stopAll && !stopAll->isEnabled() && label && label->text().contains("thành phần của Windows"));
+            CHECK(stopAll && !stopAll->isEnabled() && label && label->text().contains("thành phần Windows"));
         }
         // Chờ ứng dụng gốc: PID đang sống (chính test) -> chưa cho bắt đầu.
         PartitionRunWindow w3(plan, GetCurrentProcessId(), QString());
@@ -860,15 +1007,10 @@ int main(int argc, char** argv)
             app.processEvents();
             partTab->applySupportedRangeForTest(moveRange);
             app.processEvents();
-            // THỬ NGHIỆM: mặc định TẮT - phải tích ô xác nhận mới dời được; chưa tích thì ghi rõ lý do, ô vị trí ẩn, chỉ kéo mép phải.
-            auto* experimental = partTab->findChild<QCheckBox*>("partitionMoveExperimentalCheck");
-            CHECK(experimental != nullptr && !experimental->isChecked());
-            CHECK(partTab->moveSupportReason().contains("THỬ NGHIỆM") && !tmap->isMoveEnabled() && !startSpin->isVisibleTo(partTab));
-            CHECK(edgeNote->text().contains("THỬ NGHIỆM") && tmap->leftHandleRectForTest().isNull());
-            if (experimental)
-                experimental->setChecked(true);
-            app.processEvents();
-            // Đã tích nhưng không phải Administrator (test không chạy với quyền cao): KHÔNG dời được, ghi rõ lý do.
+            // v1.34.0: KHÔNG còn ô "THỬ NGHIỆM" - dời bật luôn khi đủ điều kiện (người dùng yêu cầu bỏ sau khi dời thật thành công).
+            CHECK(partTab->findChild<QCheckBox*>("partitionMoveExperimentalCheck") == nullptr);
+            CHECK(!partTab->moveSupportReason().contains("THỬ NGHIỆM") && !edgeNote->text().contains("THỬ NGHIỆM"));
+            // Không phải Administrator (test không chạy với quyền cao): KHÔNG dời được, ghi rõ lý do.
             if (!PartitionManager::isElevated())
             {
                 CHECK(!partTab->moveSupportReason().isEmpty() && !tmap->isMoveEnabled() && !startSpin->isVisibleTo(partTab));
@@ -991,8 +1133,8 @@ int main(int argc, char** argv)
             partTab->refreshPendingJournalForTest();
             CHECK(!partTab->hasPendingJournal() && !pending->isVisibleTo(partTab) && !resumeBtn->isVisibleTo(partTab));
             partTab->setMoveSupportForTest(false);
-            // Tắt ô THỬ NGHIỆM giữa lúc đã kéo: xem trước về hình học hiện tại, ô vị trí ẩn.
-            if (experimental)
+            // Mất điều kiện dời (vd không còn quyền Administrator) giữa lúc đã kéo: xem trước về hình học hiện tại, ô vị trí ẩn.
+            if (!PartitionManager::isElevated())
             {
                 partTab->setMoveSupportForTest(true);
                 table->selectRow(2);
@@ -1001,10 +1143,9 @@ int main(int argc, char** argv)
                 tmap->setPreviewGeometry(d2Start + 4 * GiB, d2Size);
                 CHECK(tmap->previewStart() == d2Start + 4 * GiB);
                 partTab->setMoveSupportForTest(false);
-                experimental->setChecked(false);
                 app.processEvents();
                 CHECK(tmap->previewStart() == d2Start && !tmap->isMoveEnabled() && !startSpin->isVisibleTo(partTab));
-                CHECK(partTab->moveSupportReason().contains("THỬ NGHIỆM"));
+                CHECK(partTab->moveSupportReason().contains("Administrator"));
             }
         }
     }
@@ -1274,7 +1415,7 @@ int main(int argc, char** argv)
                 // Giao diện chỉ đổi trạng thái khi xử lý sự kiện nên chắc chắn đang ở trạng thái "đang quét" ở đây.
                 CHECK(stopBtn->isVisibleTo(folderTab) && !scanBtn->isVisibleTo(folderTab));
                 const bool runningBefore = folderTab->isScanningNow();
-                const bool busyForOthers = win.isAnyOtherTabBusy(largeFilesTab);
+                const bool busyForOthers = win.isAnyOtherTabBusy(appsTab);
                 const bool busyForSelf = win.isAnyOtherTabBusy(folderTab);
                 if (runningBefore && folderTab->isScanningNow()) // luồng chắc chắn chạy suốt khoảng đo
                 {

@@ -1,9 +1,9 @@
 #include "DiskCleanupWindow.h"
 
+#include "AppsTab.h"
 #include "CleanupTab.h"
 #include "DuplicateFilesTab.h"
 #include "FolderTreeTab.h"
-#include "LargeFilesTab.h"
 #include "PartitionTab.h"
 #include "ProcessTab.h"
 #include "core/IconHelper.h"
@@ -57,8 +57,8 @@ void DiskCleanupWindow::stopSafelyCancellableWorkForQuit()
 {
     if (m_cleanupTab)
         m_cleanupTab->stopScanIfRunning(); // quét hạng mục chỉ ĐỌC - an toàn để dừng, khác với xóa thật
-    if (m_largeFilesTab)
-        m_largeFilesTab->stopScanIfRunning();
+    if (m_appsTab)
+        m_appsTab->stopScanIfRunning();
     if (m_duplicateFilesTab)
         m_duplicateFilesTab->stopScanIfRunning();
     if (m_folderTreeTab)
@@ -71,7 +71,7 @@ bool DiskCleanupWindow::isAnyOtherTabBusy(const QWidget* exceptTab) const
 {
     if (m_cleanupTab && m_cleanupTab != exceptTab && m_cleanupTab->isBusy())
         return true;
-    if (m_largeFilesTab && m_largeFilesTab != exceptTab && m_largeFilesTab->isScanningNow())
+    if (m_appsTab && m_appsTab != exceptTab && m_appsTab->isScanningNow())
         return true;
     if (m_duplicateFilesTab && m_duplicateFilesTab != exceptTab && m_duplicateFilesTab->isScanningNow())
         return true;
@@ -110,15 +110,15 @@ void DiskCleanupWindow::closeEvent(QCloseEvent* event)
         event->ignore();
         return;
     }
-    // Quét tệp lớn/tệp trùng lặp AN TOÀN để hủy giữa chừng (khác resize/xóa thật ở trên) - không cần
+    // Quét ứng dụng/tệp trùng lặp AN TOÀN để hủy giữa chừng (khác resize/xóa thật ở trên) - không cần
     // chặn đóng cửa sổ, nhưng vẫn phải tự dừng ở đây: cửa sổ này được DiskCleanupTool giữ qua QPointer và
     // TÁI DÙNG ở lần mở sau (không WA_DeleteOnClose) - đóng chỉ ẨN đi, các tab con không bị hủy nên
     // destructor của chúng (vốn đã requestStop()+wait() đúng) không bao giờ chạy, QThread quét tiếp tục
     // chạy ngầm vô ích nếu không chủ động dừng ở đây. Lượt quét theo hạng mục của CleanupTab cũng vậy.
     if (m_cleanupTab)
         m_cleanupTab->stopScanIfRunning();
-    if (m_largeFilesTab)
-        m_largeFilesTab->stopScanIfRunning();
+    if (m_appsTab)
+        m_appsTab->stopScanIfRunning();
     if (m_duplicateFilesTab)
         m_duplicateFilesTab->stopScanIfRunning();
     if (m_folderTreeTab)
@@ -138,13 +138,13 @@ void DiskCleanupWindow::buildUi()
     m_tabs->setUsesScrollButtons(false);
     m_tabs->tabBar()->setElideMode(Qt::ElideRight);
     m_cleanupTab = new CleanupTab(this);
-    m_largeFilesTab = new LargeFilesTab(this);
+    m_appsTab = new AppsTab(this);
     m_duplicateFilesTab = new DuplicateFilesTab(this);
     m_partitionTab = new PartitionTab(this);
     m_folderTreeTab = new FolderTreeTab(this);
     m_processTab = new ProcessTab(this);
     m_tabs->addTab(m_cleanupTab, "🧹  Dọn dẹp theo hạng mục");
-    m_tabs->addTab(m_largeFilesTab, "📦  Tìm tệp lớn");
+    m_tabs->addTab(m_appsTab, "🗂  Ứng dụng");
     m_tabs->addTab(m_duplicateFilesTab, "👯  Tìm tệp trùng lặp");
     m_tabs->addTab(m_partitionTab, "💽  Quản lý phân vùng");
     m_tabs->addTab(m_folderTreeTab, "🌳  Cây thư mục");

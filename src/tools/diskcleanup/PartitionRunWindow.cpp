@@ -16,6 +16,7 @@
 #include <QMessageBox>
 #include <QProcess>
 #include <QProgressBar>
+#include <QRegularExpression>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QThread>
@@ -24,6 +25,38 @@
 
 #include <algorithm>
 #include <memory>
+
+namespace
+{
+/// Mô tả kế hoạch gọn cho cửa sổ: giữ dòng đầu + dòng tóm tắt, gộp các bước thành MỘT dòng "1) ... → 2) ..." và bỏ chú thích trong ngoặc của bước
+/// (đủ nội dung ở chú thích khi rê chuột).
+QString compactPlanText(const QString& description)
+{
+    if (description.trimmed().isEmpty())
+        return QStringLiteral("(không có mô tả)");
+    QStringList head, steps;
+    static const QRegularExpression stepRe(QStringLiteral("^\\s*(\\d+)\\.\\s*(.*)$"));
+    static const QRegularExpression paren(QStringLiteral("\\s*\\([^()]*\\)"));
+    for (const QString& line : description.split(QLatin1Char('\n')))
+    {
+        const auto m = stepRe.match(line);
+        if (m.hasMatch())
+            steps << QStringLiteral("%1) %2").arg(m.captured(1), m.captured(2).remove(paren).trimmed());
+        else if (!line.trimmed().startsWith(QStringLiteral("Các bước")) && !line.trimmed().isEmpty())
+            head << line.trimmed();
+    }
+    if (!steps.isEmpty())
+        head << QStringLiteral("Các bước: ") + steps.join(QStringLiteral("   →   "));
+    return head.join(QLatin1Char('\n'));
+}
+
+/// Dòng đầu của một thông báo dài, rút gọn - cửa sổ chỉ hiện ngắn, đủ nội dung ở chú thích/hộp thoại.
+QString shortMessage(const QString& message, int maxChars = 150)
+{
+    const QString first = message.section(QLatin1Char('\n'), 0, 0).trimmed();
+    return first.size() > maxChars ? first.left(maxChars - 1) + QStringLiteral("…") : first;
+}
+} // namespace
 
 PartitionRunWindow::PartitionRunWindow(const PartitionRelocator::Plan& plan, quint32 waitPid, const QString& cleanupDir, QWidget* parent)
     : QWidget(parent)
@@ -39,16 +72,14 @@ PartitionRunWindow::PartitionRunWindow(const PartitionRelocator::Plan& plan, qui
     root->setContentsMargins(16, 14, 16, 14);
     root->setSpacing(10);
 
-    auto* head = new QLabel(
-        "Ứng dụng đã tự chép mình sang thư mục tạm và chạy lại ở đây (quyền Administrator) để ổ đang chứa ứng dụng tháo được. "
-        "Ứng dụng gốc đã đóng. KHÔNG tắt máy/rút nguồn/rút cáp trong lúc dời.",
-        this);
+    auto* head = new QLabel("Chạy từ bản sao tạm (quyền Administrator) để ổ tháo được. KHÔNG tắt máy/rút nguồn/rút cáp khi đang dời.", this);
     head->setWordWrap(true);
     head->setStyleSheet(DiskUi::bannerStyle("warn"));
     root->addWidget(head);
 
-    m_planLabel = new QLabel(m_plan.description.isEmpty() ? QStringLiteral("(không có mô tả)") : m_plan.description, this);
+    m_planLabel = new QLabel(compactPlanText(m_plan.description), this);
     m_planLabel->setObjectName("runPlanLabel");
+    m_planLabel->setToolTip(m_plan.description);
     m_planLabel->setWordWrap(true);
     m_planLabel->setTextFormat(Qt::PlainText);
     m_planLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -89,6 +120,27 @@ PartitionRunWindow::PartitionRunWindow(const PartitionRelocator::Plan& plan, qui
     m_holdersLabel->setTextFormat(Qt::PlainText);
     m_holdersLabel->setStyleSheet("background: transparent; border: none;");
     hp->addWidget(m_holdersLabel);
+    m_detailToggle = new QPushButton(QStringLiteral("▸ Chi tiết"), m_holdersPanel);
+    m_detailToggle->setObjectName("runHoldersDetailToggle");
+    m_detailToggle->setFlat(true);
+    m_detailToggle->setCursor(Qt::PointingHandCursor);
+    m_detailToggle->setStyleSheet("QPushButton { color: #0969da; border: none; background: transparent; text-align: left; padding: 0px; font-size: 12px; } "
+                                  "QPushButton:hover { text-decoration: underline; }");
+    m_detailToggle->setVisible(false);
+    hp->addWidget(m_detailToggle, 0, Qt::AlignLeft);
+    m_holdersDetail = new QLabel(m_holdersPanel);
+    m_holdersDetail->setObjectName("runHoldersDetail");
+    m_holdersDetail->setWordWrap(true);
+    m_holdersDetail->setTextFormat(Qt::PlainText);
+    m_holdersDetail->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_holdersDetail->setStyleSheet("background: transparent; border: none; color: #57606a; font-size: 12px;");
+    m_holdersDetail->setVisible(false);
+    hp->addWidget(m_holdersDetail);
+    connect(m_detailToggle, &QPushButton::clicked, this, [this]() {
+        const bool show = !m_holdersDetail->isVisibleTo(this);
+        m_holdersDetail->setVisible(show);
+        m_detailToggle->setText(show ? QStringLiteral("▾ Ẩn chi tiết") : QStringLiteral("▸ Chi tiết"));
+    });
     m_holdersTable = new QTableWidget(0, 4, m_holdersPanel);
     m_holdersTable->setObjectName("runHoldersTable");
     m_holdersTable->setHorizontalHeaderLabels({"Chương trình / dịch vụ", "PID", "Đang giữ", ""});
@@ -142,15 +194,16 @@ PartitionRunWindow::PartitionRunWindow(const PartitionRelocator::Plan& plan, qui
     m_startBtn->setEnabled(false);
     connect(m_startBtn, &QPushButton::clicked, this, &PartitionRunWindow::start);
     row->addWidget(m_startBtn);
-    m_pauseBtn = new QPushButton("⏸ Tạm dừng (chạy tiếp được)", this);
+    m_pauseBtn = new QPushButton("⏸ Tạm dừng", this);
+    m_pauseBtn->setToolTip("Dừng ở ranh giới an toàn; bấm \"Tiếp tục\" để chạy tiếp theo nhật ký.");
     m_pauseBtn->setObjectName("runPauseButton");
     m_pauseBtn->setStyleSheet(DiskUi::buttonStyle());
     m_pauseBtn->setCursor(Qt::PointingHandCursor);
     m_pauseBtn->setVisible(false);
     connect(m_pauseBtn, &QPushButton::clicked, this, &PartitionRunWindow::onPause);
     row->addWidget(m_pauseBtn);
-    m_holdersBtn = new QPushButton(m_plan.letter.isEmpty() ? QStringLiteral("🔍 Chương trình đang giữ ổ")
-                                                            : QStringLiteral("🔍 Chương trình đang giữ ổ %1:").arg(m_plan.letter.left(1).toUpper()),
+    m_holdersBtn = new QPushButton(m_plan.letter.isEmpty() ? QStringLiteral("🔍 Ai đang giữ ổ")
+                                                            : QStringLiteral("🔍 Ai đang giữ ổ %1:").arg(m_plan.letter.left(1).toUpper()),
                                    this);
     m_holdersBtn->setObjectName("runHoldersButton");
     m_holdersBtn->setStyleSheet(DiskUi::buttonStyle());
@@ -226,17 +279,17 @@ void PartitionRunWindow::onPoll()
     if (m_parentGone)
     {
         m_poll->stop();
-        m_statusLabel->setText("Sẵn sàng. Bấm \"Bắt đầu dời\" để tiếp tục (ứng dụng gốc đã đóng).");
+        m_statusLabel->setText("Sẵn sàng - bấm \"Bắt đầu dời\".");
         m_startBtn->setEnabled(true);
     }
     else if (m_waited.elapsed() > 60000)
     {
         m_poll->stop();
-        m_statusLabel->setText("Ứng dụng gốc chưa đóng sau 60 giây - có thể không khóa được ổ. Hãy đóng nó rồi bấm \"Bắt đầu dời\" (việc khóa ổ sẽ báo rõ nếu vẫn bị giữ).");
+        m_statusLabel->setText("Ứng dụng gốc chưa đóng sau 60 giây - hãy đóng nó rồi bấm \"Bắt đầu dời\".");
         m_startBtn->setEnabled(true);
     }
     else
-        m_statusLabel->setText("Đang chờ ứng dụng gốc đóng hẳn để nhả ổ...");
+        m_statusLabel->setText("Đang chờ ứng dụng gốc đóng...");
 }
 
 void PartitionRunWindow::start()
@@ -334,7 +387,8 @@ void PartitionRunWindow::onFinished(bool ok, bool resumable, QString message, in
     m_statusLabel->setText(ok ? QStringLiteral("✓ Hoàn tất")
                               : failedStep == -2 ? QStringLiteral("⚠ Chưa bắt đầu - kiểm tra trước không đạt (chưa có gì bị thay đổi)")
                                                  : QString("⚠ Dừng%1").arg(failedStep >= 0 ? QString(" ở bước %1").arg(failedStep + 1) : QString()));
-    m_progressLabel->setText(message);
+    m_progressLabel->setText(shortMessage(message)); // chữ ngắn trên cửa sổ; đủ nội dung ở chú thích và hộp thoại
+    m_progressLabel->setToolTip(message);
     m_startBtn->setEnabled(false); // chỉ bật lại ở hai trường hợp bên dưới (tiếp tục / thử lại)
     if (!ok && resumable)
     {
@@ -345,7 +399,8 @@ void PartitionRunWindow::onFinished(bool ok, bool resumable, QString message, in
     else if (!ok && (failedStep == -2 || failedStep == 0))
     {
         // Chưa đổi gì (kiểm tra trước không đạt, hoặc bước ĐẦU TIÊN lỗi trước khi ghi): đóng các chương trình đang giữ ổ rồi thử lại NGAY, khỏi mở lại ứng dụng.
-        m_startBtn->setText("🔄 Thử lại (sau khi đã đóng các chương trình giữ ổ)");
+        m_startBtn->setText("🔄 Thử lại");
+        m_startBtn->setToolTip("Thử lại sau khi đã đóng các chương trình giữ ổ.");
         m_startBtn->setEnabled(true);
         // Thường là ổ không khóa được: tự liệt kê ngay ai đang giữ ổ, kèm nút Dừng (không tự dừng gì).
         if (!m_quiet)
@@ -455,14 +510,14 @@ void PartitionRunWindow::scanHolders()
     if (height() < 600)
         resize(std::max(width(), 820), 620);
     const QString letter = m_plan.letter.left(1).toUpper();
-    setHoldersBusy(true, QStringLiteral("⏳ Đang kiểm KỸ ổ %1: - chương trình, dịch vụ, nhân Windows, WSL/máy ảo, ổ ảo... (khoảng 10-60 giây)").arg(letter));
+    setHoldersBusy(true, QStringLiteral("⏳ Đang kiểm ổ %1: (10-60 giây)...").arg(letter));
     m_holdersStop = false;
     auto result = std::make_shared<VolumeHolders::Report>();
     // Tiến độ từ luồng quét -> nhãn (luồng giao diện).
     auto progress = [this, letter](int n) {
         QMetaObject::invokeMethod(this, [this, letter, n]() {
             if (m_holdersBusy)
-                m_holdersLabel->setText(QStringLiteral("⏳ Đang kiểm KỸ ổ %1: - đã hỏi %2 tệp/thư mục có thể đang bị giữ...").arg(letter).arg(n));
+                m_holdersLabel->setText(QStringLiteral("⏳ Đang kiểm ổ %1: - đã hỏi %2 tệp...").arg(letter).arg(n));
         }, Qt::QueuedConnection);
     };
     runInBackground([this, result, letter, progress]() { *result = VolumeHolders::scan(letter, &m_holdersStop, true, progress); },
@@ -551,59 +606,64 @@ void PartitionRunWindow::showHolders(const VolumeHolders::Report& report)
     // Không còn gì để dừng: nút "Buộc tháo ổ" là đường duy nhất còn lại - làm nổi bật.
     m_forceBtn->setStyleSheet(stoppable == 0 && report.error.isEmpty() ? DiskUi::dangerButtonStyle() : DiskUi::buttonStyle());
 
-    QStringList lines;
+    // Tóm tắt NGẮN luôn hiện; phần dài (driver lọc, thống kê kiểm, tiến trình không đọc được...) nằm sau nút "Chi tiết".
+    QStringList lines, detail;
     bool anyStoppable = false;
     for (const VolumeHolders::Holder& h : report.holders)
         anyStoppable = anyStoppable || h.stoppable();
     if (!report.error.isEmpty())
         lines << "⚠ " + report.error;
     else if (report.holders.isEmpty())
-        lines << QStringLiteral("Đã kiểm kỹ mà KHÔNG thấy chương trình/dịch vụ/thành phần Windows nào đang mở tệp trên ổ %1: - thứ chặn khóa ổ đang ở "
-                                "mức DRIVER/tiến trình được bảo vệ (phần mềm diệt virus như Defender, EDR, ổ đĩa ảo/WSL2...) mà không ứng dụng nào nhìn "
-                                "thấy được. Cách nhanh nhất: bấm \"⚠ Buộc tháo ổ rồi thử lại\" (như chkdsk /x). Nếu vẫn không được: khởi động lại máy "
-                                "rồi dời NGAY, chưa mở WSL/Docker/VS Code/phần mềm đồng bộ.")
+        lines << QStringLiteral("Không thấy chương trình nào giữ ổ %1: - thứ chặn nằm ở mức driver/phần mềm bảo mật. Thử \"⚠ Buộc tháo ổ rồi thử lại\"; "
+                                "không được thì khởi động lại máy rồi dời ngay.")
                      .arg(letter);
     else if (!anyStoppable)
-        lines << QStringLiteral("Ổ %1: đang bị giữ bởi thành phần của Windows (không dừng được từ đây) - xem cột \"Đang giữ\" để biết cách gỡ, rồi bấm "
-                                "\"Thử lại\".")
-                     .arg(letter);
+        lines << QStringLiteral("Ổ %1: đang bị giữ bởi thành phần Windows (không dừng được từ đây) - xem cột \"Đang giữ\", rồi bấm \"Thử lại\".").arg(letter);
     else
-        lines << QStringLiteral("%1 chương trình/dịch vụ đang giữ ổ %2: - bấm \"Dừng\" từng cái (hoặc \"Dừng tất cả\") rồi bấm \"Thử lại\". "
-                                "Dừng chương trình thường = buộc thoát (mất dữ liệu chưa lưu); dịch vụ được dừng đúng cách và chạy lại khi khởi "
-                                "động lại máy. Phần mềm đồng bộ (OneDrive/Google Drive/Nextcloud...) sẽ tự chạy lại sau khi khởi động lại.")
+        lines << QStringLiteral("%1 chương trình/dịch vụ đang giữ ổ %2: - bấm \"Dừng\" từng cái hoặc \"Dừng tất cả\", rồi \"Thử lại\".")
                      .arg(report.holders.size())
                      .arg(letter);
+    if (anyStoppable)
+        detail << QStringLiteral("Dừng chương trình thường = buộc thoát (mất dữ liệu chưa lưu); dịch vụ được dừng đúng cách và chạy lại khi khởi động lại máy. "
+                                 "Phần mềm đồng bộ (OneDrive/Google Drive/Nextcloud...) tự chạy lại sau khi khởi động lại.");
     if (report.pagefileOnDrive)
-        lines << QStringLiteral("⚠ Ổ %1: có tệp hoán trang (pagefile/swapfile) - Windows không bao giờ nhả ổ này khi đang chạy. Tắt bộ nhớ ảo trên ổ %1: "
-                                "(Hệ thống > Cài đặt hệ thống nâng cao > Hiệu năng > Nâng cao > Bộ nhớ ảo) rồi khởi động lại máy.")
-                     .arg(letter);
+    {
+        lines << QStringLiteral("⚠ Ổ %1: có pagefile - tắt bộ nhớ ảo trên ổ rồi khởi động lại máy.").arg(letter);
+        detail << QStringLiteral("Pagefile/swapfile: Windows không nhả ổ này khi đang chạy. Tắt bộ nhớ ảo trên ổ %1: (Hệ thống > Cài đặt hệ thống nâng cao > "
+                                 "Hiệu năng > Nâng cao > Bộ nhớ ảo) rồi khởi động lại máy.")
+                      .arg(letter);
+    }
+    if (!report.elevated && report.error.isEmpty())
+        lines << QStringLiteral("(Chưa có quyền Administrator - chỉ thấy chương trình của tài khoản này.)");
     if (!report.handleScanComplete)
-        lines << QStringLiteral("Lưu ý: chưa quét hết được mọi tệp đang mở (một số truy vấn bị treo) - danh sách có thể thiếu.");
+        detail << QStringLiteral("Chưa quét hết mọi tệp đang mở (một số truy vấn bị treo) - danh sách có thể thiếu.");
     for (const QString& note : report.notes)
-        lines << note;
+        detail << note;
     if (!report.filters.isEmpty())
     {
         QStringList hints;
         for (const QString& f : report.filters)
             if (const QString h = VolumeHolders::filterHint(f); !h.isEmpty())
                 hints << "• " + h;
-        lines << QStringLiteral("Driver lọc đang gắn vào ổ %1: %2").arg(letter, report.filters.join(", "));
+        detail << QStringLiteral("Driver lọc đang gắn vào ổ %1: %2").arg(letter, report.filters.join(", "));
         if (!hints.isEmpty() && (report.holders.isEmpty() || !anyStoppable))
-            lines << hints.join("\n");
+            detail << hints.join("\n");
     }
     if (report.deepScanDone)
-        lines << QStringLiteral("Đã kiểm kỹ: liệt kê %1 tệp/thư mục, hỏi \"ai đang mở\" %2 tệp có khả năng bị giữ%3.")
-                     .arg(report.entriesListed)
-                     .arg(report.filesChecked)
-                     .arg(report.deepLimited ? QStringLiteral(" (chạm giới hạn - có thể còn sót)") : QString());
+        detail << QStringLiteral("Đã kiểm kỹ: liệt kê %1 tệp/thư mục, hỏi \"ai đang mở\" %2 tệp có khả năng bị giữ%3.")
+                      .arg(report.entriesListed)
+                      .arg(report.filesChecked)
+                      .arg(report.deepLimited ? QStringLiteral(" (chạm giới hạn - có thể còn sót)") : QString());
     if (!report.unreadable.isEmpty() && report.holders.isEmpty())
-        lines << QStringLiteral("Không đọc được %1 tiến trình được bảo vệ (vd phần mềm diệt virus: %2) - nếu sau khi dừng hết vẫn không khóa được ổ, "
-                                "hãy tạm tắt bảo vệ thời gian thực/phần mềm đó.")
-                     .arg(report.unreadable.size())
-                     .arg(report.unreadable.mid(0, 4).join(", ") + (report.unreadable.size() > 4 ? ", ..." : ""));
-    if (!report.elevated && report.error.isEmpty())
-        lines << QStringLiteral("(Đang chạy không có quyền Administrator - chỉ thấy chương trình của tài khoản này.)");
+        detail << QStringLiteral("Không đọc được %1 tiến trình được bảo vệ (vd phần mềm diệt virus: %2) - nếu vẫn không khóa được ổ, hãy tạm tắt bảo vệ "
+                                 "thời gian thực/phần mềm đó.")
+                      .arg(report.unreadable.size())
+                      .arg(report.unreadable.mid(0, 4).join(", ") + (report.unreadable.size() > 4 ? ", ..." : ""));
     m_holdersLabel->setText(lines.join("\n"));
+    m_holdersDetail->setText(detail.join("\n"));
+    m_detailToggle->setVisible(!detail.isEmpty());
+    if (detail.isEmpty())
+        m_holdersDetail->setVisible(false);
 }
 
 void PartitionRunWindow::onStopHolder(int row)

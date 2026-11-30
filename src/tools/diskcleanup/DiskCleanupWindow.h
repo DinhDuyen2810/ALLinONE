@@ -4,13 +4,13 @@
 
 class QTabWidget;
 class CleanupTab;
-class LargeFilesTab;
+class AppsTab;
 class DuplicateFilesTab;
 class PartitionTab;
 class FolderTreeTab;
 class ProcessTab;
 
-/// Cửa sổ Disk Cleanup: dọn dẹp rác hệ thống theo hạng mục, tìm/xóa tệp lớn, tìm tệp trùng lặp,
+/// Cửa sổ Disk Cleanup: dọn dẹp rác hệ thống theo hạng mục, danh sách ứng dụng (kể cả ứng dụng đã xóa còn sót tệp), tìm tệp trùng lặp,
 /// quản lý/đổi kích thước phân vùng đĩa, xem cây thư mục theo dung lượng và xem tiến trình/RAM đang chạy.
 class DiskCleanupWindow : public QWidget
 {
@@ -52,7 +52,7 @@ private:
 
     QTabWidget* m_tabs{nullptr};
     CleanupTab* m_cleanupTab{nullptr};
-    LargeFilesTab* m_largeFilesTab{nullptr};
+    AppsTab* m_appsTab{nullptr};
     DuplicateFilesTab* m_duplicateFilesTab{nullptr};
     PartitionTab* m_partitionTab{nullptr};
     FolderTreeTab* m_folderTreeTab{nullptr};

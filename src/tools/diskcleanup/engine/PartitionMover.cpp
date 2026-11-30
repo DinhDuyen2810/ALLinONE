@@ -291,8 +291,7 @@ public:
         {
             if (error)
             {
-                QString msg = QStringLiteral("Không khóa được ổ%1 - đang có chương trình giữ ổ này (cửa sổ Explorer/Terminal/VS Code đang mở ở ổ, chương trình đang chạy từ ổ, "
-                                             "tệp đang mở, pagefile, phần mềm quét/đồng bộ...). Hãy đóng chúng rồi thử lại. (%2)")
+                QString msg = QStringLiteral("Không khóa được ổ%1 - đang có chương trình giữ ổ. Hãy đóng chúng rồi thử lại. (%2)")
                                   .arg(driveLetter.isEmpty() ? QString() : (" " + driveLetter.left(1).toUpper() + ":"), winError(code));
                 // v1.33.0: chỉ ra ĐÚNG ai đang giữ ổ - kể cả chương trình chỉ MỞ TỆP trên ổ (phần mềm đồng bộ, trình đánh chỉ mục, dịch vụ...),
                 // không chỉ chương trình chạy từ ổ. Cửa sổ dời phân vùng còn có bảng để dừng từng cái (VolumeHolders).
@@ -314,11 +313,9 @@ public:
                 if (holders.pagefileOnDrive)
                     msg += QStringLiteral("\nỔ này có tệp hoán trang (pagefile) - phải tắt bộ nhớ ảo trên ổ rồi khởi động lại máy.");
                 if (!forced && names.isEmpty())
-                    msg += QStringLiteral("\nKhông chương trình nào thấy được đang giữ ổ - thứ giữ ổ ở mức driver/tiến trình được bảo vệ. Dùng nút "
-                                          "\"⚠ Buộc tháo ổ rồi thử lại\" (như chkdsk /x) trong cửa sổ dời phân vùng.");
+                    msg += QStringLiteral("\nKhông thấy chương trình nào giữ ổ (thứ giữ ở mức driver/phần mềm bảo mật). Thử nút \"⚠ Buộc tháo ổ rồi thử lại\".");
                 if (forced)
-                    msg += QStringLiteral("\nĐã thử BUỘC THÁO ổ (như chkdsk /x) nhưng vẫn không khóa được - thường do pagefile, ổ đĩa ảo/máy ảo đang chạy từ "
-                                          "ổ này, hoặc trình điều khiển giữ ổ. Khởi động lại máy rồi dời ngay.");
+                    msg += QStringLiteral("\nĐã buộc tháo ổ mà vẫn không khóa được (pagefile, máy ảo/ổ ảo, hoặc driver giữ ổ). Khởi động lại máy rồi dời ngay.");
                 *error = msg;
             }
             m_h.reset();

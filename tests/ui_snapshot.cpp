@@ -10,6 +10,7 @@
 #include "ui/AppTheme.h"
 #include "tools/android/AndroidControlWindow.h"
 #include "tools/connect/ConnectWindow.h"
+#include "tools/diskcleanup/AppsTab.h"
 #include "tools/diskcleanup/CleanupTab.h"
 #include "tools/diskcleanup/DiskCleanupWindow.h"
 #include "tools/diskcleanup/PartitionRunWindow.h"
@@ -75,6 +76,20 @@ void snap(QWidget* w, const QString& tool, const QString& dir)
                 for (int i = 0; i < 600 && cleanup->isBusy(); ++i)
                     settle(100);
                 std::printf("CleanupTab: quet xong (%s)\n", cleanup->isBusy() ? "CHUA XONG - het gio" : "ok");
+            }
+        }
+    }
+    // UI_SNAPSHOT_APPS_SCAN=1: bấm "Quét" ở tab Ứng dụng (CHỈ ĐỌC: registry + duyệt AppData/Program Files) rồi chờ xong.
+    if (tool == QLatin1String("diskcleanup") && !qEnvironmentVariableIsEmpty("UI_SNAPSHOT_APPS_SCAN"))
+    {
+        if (auto* apps = w->findChild<AppsTab*>())
+        {
+            if (auto* scan = apps->findChild<QPushButton*>("appsScanButton"))
+            {
+                scan->click();
+                for (int i = 0; i < 3000 && apps->isScanningNow(); ++i)
+                    settle(100);
+                std::printf("AppsTab: quet xong (%s), %d dong\n", apps->isScanningNow() ? "CHUA XONG - het gio" : "ok", apps->visibleRowCount());
             }
         }
     }

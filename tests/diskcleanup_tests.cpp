@@ -32,6 +32,7 @@
 
 #include "core/AppPaths.h"
 
+#include "tools/diskcleanup/engine/AppInventory.h"
 #include "tools/diskcleanup/engine/CacheLocator.h"
 #include "tools/diskcleanup/engine/CategoryRegistry.h"
 #include "tools/diskcleanup/engine/CleanupSystem.h"
@@ -3820,6 +3821,208 @@ int main(int argc, char** argv)
             CHECK(found[0].path == r + "/OldGameXyz");
             CHECK(found[0].sizeBytes == 5000 && found[0].fileCount == 1);
         }
+    }
+
+    // ---- AppInventory (v1.34.0): danh sách ứng dụng + ứng dụng ĐÃ XÓA còn sót tệp. Chỉ ĐỌC; tệp chỉ tạo trong thư mục tạm của test ----
+    {
+        using namespace AppInventory;
+        // Hàm thuần
+        CHECK(parseInstallDate("20240115") == "2024-01-15" && parseInstallDate(" 20261007 ") == "2026-10-07");
+        CHECK(parseInstallDate("").isEmpty() && parseInstallDate("2024/01/15").isEmpty() && parseInstallDate("20241345").isEmpty());
+        CHECK(exePathFromCommand("\"C:\\Program Files\\X Y\\x.exe\" /S") == "C:/Program Files/X Y/x.exe");
+        CHECK(exePathFromCommand("C:\\Foo\\bar.exe,0") == "C:/Foo/bar.exe" && exePathFromCommand("\"C:\\Foo\\bar.exe\",-3") == "C:/Foo/bar.exe");
+        CHECK(exePathFromCommand("C:\\Program Files\\Foo Bar\\unins000.exe /uninstall") == "C:/Program Files/Foo Bar/unins000.exe");
+        CHECK(exePathFromCommand("MsiExec.exe /X{0F1A}") == "MsiExec.exe");
+        CHECK(exePathFromCommand("C:\\a\\b.ico").isEmpty() && exePathFromCommand("").isEmpty() && exePathFromCommand("\"C:\\a\\b.exe").isEmpty());
+        CHECK(isUpdateEntry("Update for Windows (KB5001234)", "KB5001234", "") && isUpdateEntry("Foo patch", "x", "Foo") && isUpdateEntry("Hotfix", "KB1234567", ""));
+        CHECK(!isUpdateEntry("Git", "Git_is1", "") && !isUpdateEntry("Visual C++ Redistributable", "{GUID}", ""));
+        CHECK(storeDisplayName("Movies & TV", "Microsoft.ZuneVideo_10.0_x64__8wekyb3d8bbwe") == "Movies & TV");
+        CHECK(storeDisplayName("@{Microsoft.ZuneVideo_10.0?ms-resource://X/Y}", "Microsoft.ZuneVideo_10.0_x64__8wekyb3d8bbwe") == "Microsoft.ZuneVideo");
+        CHECK(storeDisplayName("", "Foo.Bar_1.0_x64__abc") == "Foo.Bar");
+        CHECK(isStoreSystemPackage("Microsoft.VCLibs.140.00_14.0_x64__8wekyb3d8bbwe", "C:/Program Files/WindowsApps/x"));
+        CHECK(isStoreSystemPackage("c5e2524a-ea46-4f67-841f-6a9465d9d515_10.0_neutral_neutral_cw5n1h2txyewy", ""));
+        CHECK(isStoreSystemPackage("Foo.App_1.0_x64__abc", "C:/Windows/SystemApps/Foo.App_abc"));
+        CHECK(!isStoreSystemPackage("CanonicalGroupLimited.Ubuntu22.04LTS_2204_x64__79rhkp1fndgsc", "C:/Program Files/WindowsApps/x"));
+        CHECK(isUninstallerName("unins000.exe") && isUninstallerName("Uninstall.exe") && isUninstallerName("uninst.exe") && isUninstallerName("UNINSTALL-Foo.exe"));
+        CHECK(!isUninstallerName("setup.exe") && !isUninstallerName("foo.exe") && !isUninstallerName("unins000.dll"));
+        {
+            ExeIdentity a{"Foo Studio", "Foo Inc", "Foo main", "1.2"}, b{"Foo Studio", "Foo Inc", "Foo helper", "1.2"};
+            ExeIdentity c{"Microsoft® Windows® Operating System", "Microsoft Corporation", "x", "10.0"}, none;
+            const ExeIdentity picked = pickIdentity({c, a, none, b});
+            CHECK(picked.productName == "Foo Studio" && picked.companyName == "Foo Inc" && picked.version == "1.2");
+            CHECK(!pickIdentity({none}).valid() && pickIdentity({}).productName.isEmpty());
+            CHECK(pickIdentity({ExeIdentity{"", "Bar Ltd", "Bar Tool", "9"}}).productName == "Bar Tool"); // không có ProductName: dùng mô tả tệp
+        }
+        // VERSIONINFO thật của một tệp Windows
+        const ExeIdentity notepadId = readExeIdentity(FsSafety::windowsDirectory() + "/System32/notepad.exe");
+        CHECK(notepadId.valid() && notepadId.companyName.contains("Microsoft") && !notepadId.version.isEmpty());
+        CHECK(!readExeIdentity(FsSafety::windowsDirectory() + "/System32/drivers/etc/hosts").valid()); // không phải tệp có VERSIONINFO
+        CHECK(!readExeIdentity("Z:/khong/ton/tai.exe").valid());
+
+        // registeredKeys + describe
+        {
+            InstalledApp a;
+            a.name = "Foo Studio Pro";
+            a.publisher = "Foo Software Ltd";
+            a.registryKey = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FooStudio_is1";
+            a.installLocation = "C:/Program Files/FooStudioDir";
+            a.exePath = "C:/Program Files/FooStudioDir/foomain.exe";
+            const QSet<QString> k = registeredKeys({a});
+            CHECK(k.contains("foostudiopro") && k.contains("foostudiois1") && k.contains("foostudiodir") && k.contains("foomain") && k.contains("software"));
+            a.status = Status::BrokenEntry;
+            a.note = "thư mục không còn";
+            a.sizeBytes = 5 * 1024 * 1024;
+            a.sizeMeasured = true;
+            const QString d = describe(a);
+            CHECK(d.contains("Foo Studio Pro") && d.contains("Mục gỡ cài đặt hỏng") && d.contains("5.0 MB") && d.contains("đo thật") && d.contains("thư mục không còn"));
+        }
+
+        // ---- Quét thư mục trên cây tạm: ứng dụng sót, ứng dụng chạy thẳng, gộp nhiều nơi, bằng chứng ----
+        QTemporaryDir tmp;
+        CHECK(tmp.isValid());
+        const QString base = tmp.path();
+        const QString local = base + "/Local", roaming = base + "/Roaming", pf = base + "/ProgramFiles";
+        for (const QString& d : {local + "/RemovedStudio", roaming + "/RemovedStudio", local + "/InstalledToolQq", local + "/Microsoft", local + "/OnlyData",
+                                 local + "/TinyOne", pf + "/PortableThing", pf + "/EmptyRemnant", pf + "/Windows Defender", roaming + "/WithExe"})
+            QDir().mkpath(d);
+        writeFile(local + "/RemovedStudio/cache.bin", 3000);
+        writeFile(roaming + "/RemovedStudio/config.json", 1000);
+        // Tệp chạy thật (chép notepad.exe) để có VERSIONINFO + một bộ gỡ cài đặt còn lại
+        const QString notepadSrc = FsSafety::windowsDirectory() + "/System32/notepad.exe";
+        CHECK(QFile::copy(notepadSrc, local + "/RemovedStudio/studio.exe"));
+        writeFile(local + "/RemovedStudio/unins000.exe", 100);
+        writeFile(local + "/InstalledToolQq/data.bin", 500);
+        writeFile(local + "/Microsoft/x.bin", 500);
+        writeFile(local + "/OnlyData/settings.ini", 2000);
+        writeFile(local + "/TinyOne/a.bin", 10);
+        CHECK(QFile::copy(notepadSrc, pf + "/PortableThing/portable.exe"));
+        writeFile(pf + "/PortableThing/readme.txt", 50);
+        writeFile(pf + "/EmptyRemnant/log.txt", 4000);
+        writeFile(pf + "/Windows Defender/x.dll", 100);
+        CHECK(QFile::copy(notepadSrc, roaming + "/WithExe/tool.exe"));
+
+        Traces tr;
+        tr.muiName.insert((local + "/RemovedStudio/studio.exe").toLower(), "Removed Studio 2019");
+        tr.muiCompany.insert((local + "/RemovedStudio/studio.exe").toLower(), "Studio Corp");
+        tr.shortcuts.append({"C:/Users/x/Start Menu/Removed Studio.lnk", local + "/RemovedStudio/studio.exe"});
+        tr.registryChildren.insert("HKCU\\Software", {"removedstudio", "unrelated"});
+        const QSet<QString> keys = LeftoverFinder::nameKeys({"Installed Tool Qq"});
+        std::atomic_bool stop{false};
+        const QList<Root> roots{{pf, "Program Files", true}, {local, "AppData\\Local", false}, {roaming, "AppData\\Roaming", false}};
+        QStringList progressSeen;
+        const FolderScan scan = scanFolders(roots, keys, tr, stop, {}, 0, [&](const QString& d) { progressSeen << d; });
+        CHECK(!progressSeen.isEmpty());
+
+        // Ứng dụng chạy thẳng: thư mục có tệp chạy trong gốc "Program Files", không khớp mục nào
+        CHECK(scan.unregistered.size() == 1);
+        if (scan.unregistered.size() == 1)
+        {
+            const InstalledApp& u = scan.unregistered.first();
+            CHECK(u.status == Status::Unregistered && u.source == Source::Unregistered && u.installLocation == pf + "/PortableThing");
+            CHECK(u.sizeMeasured && u.sizeBytes > 50 && u.name == notepadId.productName && u.publisher == notepadId.companyName);
+            CHECK(u.id == "path:" + pf + "/PortableThing" && !u.installDate.isEmpty());
+        }
+
+        // Ứng dụng đã xóa: RemovedStudio (2 nơi gộp 1) + OnlyData + TinyOne + EmptyRemnant (Program Files không có tệp chạy) + WithExe
+        QHash<QString, LeftoverApp> byFolder;
+        for (const LeftoverApp& l : scan.leftovers)
+            for (const LeftoverFolder& f : l.folders)
+                byFolder.insert(f.path, l);
+        CHECK(!byFolder.contains(local + "/InstalledToolQq"));   // khớp ứng dụng đang cài
+        CHECK(!byFolder.contains(local + "/Microsoft"));         // thư mục của Windows
+        CHECK(!byFolder.contains(pf + "/Windows Defender"));     // thành phần Windows trong Program Files
+        CHECK(!byFolder.contains(pf + "/PortableThing"));        // là ứng dụng chạy thẳng, không phải phần sót
+        CHECK(byFolder.contains(local + "/OnlyData") && byFolder.contains(local + "/TinyOne") && byFolder.contains(pf + "/EmptyRemnant"));
+        CHECK(scan.leftovers.size() == 5);
+        // Sắp xếp lớn nhất trước
+        for (int i = 1; i < scan.leftovers.size(); ++i)
+            CHECK(scan.leftovers[i - 1].sizeBytes() >= scan.leftovers[i].sizeBytes());
+
+        const LeftoverApp rs = byFolder.value(local + "/RemovedStudio");
+        CHECK(rs.folders.size() == 2 && byFolder.contains(roaming + "/RemovedStudio") && byFolder.value(roaming + "/RemovedStudio").name == rs.name);
+        CHECK(rs.name == notepadId.productName && rs.publisher == notepadId.companyName && rs.identifiedBy.contains("tệp chạy"));
+        CHECK(rs.uninstaller == local + "/RemovedStudio/unins000.exe");
+        CHECK(rs.shortcuts.size() == 1 && rs.registryKeys == QStringList({"HKCU\\Software\\RemovedStudio"}));
+        CHECK(rs.confidence == 2 && rs.exeCount() == 2 && rs.fileCount() == 4);
+        CHECK(rs.sizeBytes() >= 4000);
+        const QString ev = rs.evidence.join("\n");
+        CHECK(ev.contains("Windows từng chạy studio.exe (MuiCache)") && ev.contains("Removed Studio 2019") && ev.contains("Studio Corp"));
+        CHECK(ev.contains("Lối tắt Start Menu") && ev.contains("khóa registry") && ev.contains("bộ gỡ cài đặt") && ev.contains("Còn thư mục"));
+        CHECK(ev.contains("⚠ Còn") && ev.contains("tệp chạy"));
+        const QString desc = describe(rs);
+        CHECK(desc.contains("ĐÃ XÓA") && desc.contains("Các nơi còn tệp") && desc.contains("Vì sao biết") && desc.contains("độ tin cậy: cao"));
+
+        const LeftoverApp od = byFolder.value(local + "/OnlyData");
+        CHECK(od.name == "OnlyData" && od.confidence == 0 && od.identifiedBy.contains("tên thư mục") && od.exeCount() == 0);
+        CHECK(od.evidence.join("\n").contains("chỉ còn dữ liệu") && od.registryKeys.isEmpty() && od.shortcuts.isEmpty());
+        CHECK(byFolder.value(pf + "/EmptyRemnant").folders.first().where == "Program Files");
+        const LeftoverApp we = byFolder.value(roaming + "/WithExe");
+        CHECK(we.exeCount() == 1 && we.evidence.join("\n").contains("chạy thẳng"));
+
+        // Ngưỡng dung lượng tối thiểu: bỏ phần sót nhỏ (TinyOne 10 byte)
+        const FolderScan big = scanFolders(roots, keys, tr, stop, {}, 1000);
+        QSet<QString> bigPaths;
+        for (const LeftoverApp& l : big.leftovers)
+            for (const LeftoverFolder& f : l.folders)
+                bigPaths.insert(f.path);
+        CHECK(!bigPaths.contains(local + "/TinyOne") && bigPaths.contains(local + "/OnlyData"));
+        // Dừng giữa chừng: không trả kết quả nào sau khi cờ dừng bật
+        std::atomic_bool stopped{true};
+        const FolderScan none = scanFolders(roots, keys, tr, stopped, {}, 0);
+        CHECK(none.leftovers.isEmpty() && none.unregistered.isEmpty());
+        // Thư mục dữ liệu của ứng dụng chạy thẳng KHÔNG bị coi là "sót": đặt một thư mục AppData cùng tên PortableThing
+        QDir().mkpath(local + "/PortableThing");
+        writeFile(local + "/PortableThing/state.db", 800);
+        const FolderScan withData = scanFolders(roots, keys, tr, stop, {}, 0);
+        bool dataListed = false;
+        for (const LeftoverApp& l : withData.leftovers)
+            for (const LeftoverFolder& f : l.folders)
+                dataListed = dataListed || f.path == local + "/PortableThing";
+        CHECK(!dataListed);
+
+        // ---- measureSizes: đo thật + bỏ qua mục hỏng/Store/thư mục bị bảo vệ ----
+        QDir().mkpath(base + "/AppA/sub");
+        writeFile(base + "/AppA/a.bin", 1000);
+        writeFile(base + "/AppA/sub/b.bin", 2000);
+        InstalledApp ok, brokenApp, store, sharedA, outside;
+        ok.id = "ok";
+        ok.installLocation = base + "/AppA";
+        ok.sizeBytes = 123; // khai báo của registry - sẽ bị thay bằng số đo thật
+        sharedA = ok;
+        sharedA.id = "shared";
+        brokenApp = ok;
+        brokenApp.id = "broken";
+        brokenApp.status = Status::BrokenEntry;
+        store = ok;
+        store.id = "store";
+        store.source = Source::Store;
+        outside.id = "protected";
+        QDir().mkpath(base + "/ProtectedElsewhere");
+        writeFile(base + "/ProtectedElsewhere/p.bin", 700);
+        outside.installLocation = base + "/ProtectedElsewhere";
+        QList<InstalledApp> list{ok, brokenApp, store, sharedA, outside};
+        QMap<int, qint64> measured;
+        measureSizes(list, stop, {base + "/ProtectedElsewhere"}, [&](int i, qint64 b) { measured.insert(i, b); });
+        CHECK(list[0].sizeMeasured && list[0].sizeBytes == 3000 && list[3].sizeBytes == 3000 && measured.size() == 2);
+        CHECK(!list[1].sizeMeasured && list[1].sizeBytes == 123 && !list[2].sizeMeasured && list[2].sizeBytes == 123);
+        CHECK(!list[4].sizeMeasured); // thư mục bị bảo vệ: không quy cho ứng dụng nào
+        // mô tả ứng dụng cài thủ công
+        CHECK(describe(scan.unregistered.first()).contains("Chạy thẳng") && describe(scan.unregistered.first()).contains("tạo thư mục"));
+
+        // ---- Đọc thật (CHỈ ĐỌC): registry + Store ----
+        const QList<InstalledApp> real = listInstalled(qEnvironmentVariable("LOCALAPPDATA"));
+        bool allNamed = true, allIds = true;
+        QSet<QString> ids;
+        for (const InstalledApp& a : real)
+        {
+            allNamed = allNamed && !a.name.isEmpty();
+            allIds = allIds && !a.id.isEmpty() && !ids.contains(a.id);
+            ids.insert(a.id);
+        }
+        CHECK(!real.isEmpty() && allNamed && allIds);
+        const QList<Root> realRoots = defaultRoots();
+        CHECK(!realRoots.isEmpty() && realRoots.first().programFiles);
+        std::printf("AppInventory that: %lld ung dung dang ky, %lld goc quet\n", static_cast<long long>(real.size()), static_cast<long long>(realRoots.size()));
     }
 
     // ---- DuplicateFinder: băm nhanh đầu+cuối loại tệp cùng cỡ khác nội dung mà không đọc hết ----

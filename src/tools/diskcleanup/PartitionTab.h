@@ -160,7 +160,6 @@ private:
     QProgressBar* m_progressBar{nullptr};
     QLabel* m_startLabel{nullptr};
     QDoubleSpinBox* m_startSpin{nullptr}; // vị trí bắt đầu mới (GB từ đầu đĩa) - chỉ hiện khi dời được
-    QCheckBox* m_experimentalCheck{nullptr}; // ô xác nhận THỬ NGHIỆM: dời/kéo mép trái chỉ bật khi tích (mặc định tắt)
     QLabel* m_pendingBanner{nullptr};
     QPushButton* m_resumeBtn{nullptr};
     QPushButton* m_abandonBtn{nullptr};

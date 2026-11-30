@@ -62,13 +62,15 @@
 | `src/tools/diskcleanup/engine/CleanupExecutor.*` | Thực hiện xóa (qua Thùng rác mặc định) trên QThread riêng |
 | `src/tools/diskcleanup/engine/FsSafety.*` | Lớp an toàn hệ thống tệp: duyệt Win32 không đi xuyên junction/symlink thư mục, danh tính tệp vật lý, kiểm thư mục gốc đáng ngờ |
 | `src/tools/diskcleanup/engine/DiskSpaceInfo.*` | Dung lượng từng ổ đĩa (thuần Qt, QStorageInfo) |
-| `src/tools/diskcleanup/engine/LargeFileScanner.*` | Tìm tệp lớn trong một thư mục gốc tùy chọn, QThread riêng |
+| `src/tools/diskcleanup/engine/LargeFileScanner.*` | Tìm tệp lớn trong một thư mục gốc tùy chọn, QThread riêng (từ v1.34.0 không còn tab dùng - giữ lõi + test) |
+| `src/tools/diskcleanup/engine/AppInventory.*` | (v1.34.0) Danh sách ứng dụng: registry + Store + chạy thẳng + mục gỡ hỏng + ứng dụng ĐÃ XÓA còn sót tệp (VERSIONINFO, MuiCache, lối tắt, registry, bộ gỡ); chỉ đọc |
+| `src/tools/diskcleanup/engine/AppScanner.*` | (v1.34.0) QThread quét ứng dụng 3 giai đoạn (registry -> thư mục -> đo dung lượng thật), dừng được |
 | `src/tools/diskcleanup/engine/DuplicateFinder.*` | Tìm tệp trùng lặp NỘI DUNG (nhóm theo kích thước rồi hash SHA-256), QThread riêng |
 | `src/tools/diskcleanup/engine/PartitionManager.*` | Liệt kê/đổi kích thước phân vùng qua PowerShell (Get-Partition/Get-PartitionSupportedSize/Resize-Partition), kiểm tra quyền Administrator (Win32) |
 | `src/tools/diskcleanup/engine/PartitionResizer.*` | Chạy `Resize-Partition` thật trên QThread riêng (co giãn lớn có thể mất vài phút) |
 | `src/tools/diskcleanup/DiskUiStyle.h` | Style Light Theme dùng chung cho UI Disk Cleanup (giống `ConnectUiStyle.h`/`WifiUiStyle.h`) |
 | `src/tools/diskcleanup/CleanupTab.*` | Tab "Dọn dẹp theo hạng mục": tổng quan dung lượng ổ đĩa, bảng hạng mục có thể tick, quét/dọn dẹp |
-| `src/tools/diskcleanup/LargeFilesTab.*` | Tab "Tìm tệp lớn": chọn thư mục/ổ, ngưỡng kích thước, quét và xóa/mở thư mục chứa |
+| `src/tools/diskcleanup/AppsTab.*` | (v1.34.0, thay `LargeFilesTab`) Tab "Ứng dụng": bảng ứng dụng + ứng dụng đã xóa còn sót, lọc/tìm/sắp xếp, chi tiết "từ đâu ra", mở thư mục, xóa phần sót vào Thùng rác |
 | `src/tools/diskcleanup/DuplicateFilesTab.*` | Tab "Tìm tệp trùng lặp": quét 1 thư mục, hiển thị theo nhóm (cây), xóa các bản thừa vào Thùng rác |
 | `src/tools/diskcleanup/PartitionTab.*` | Tab "Quản lý phân vùng": liệt kê phân vùng, đổi kích thước có xác nhận gõ lại tên ổ đĩa |
 | `src/tools/diskcleanup/DiskMapWidget.*` | Sơ đồ đĩa kiểu Disk Management (vẽ khối phân vùng/vùng chưa phân bổ, tay nắm kéo mép phải, khóa hướng); CHỈ vẽ + thu thập chuột/phím, không đụng đĩa |
@@ -301,7 +303,7 @@ thật để xác nhận có thật hay chỉ là hiện tượng chụp ảnh.
 
 ## 4f. Disk Cleanup (đã hoàn thiện)
 Tham khảo CCleaner/BleachBit/Windows Disk Cleanup: quét và dọn các hạng mục tệp rác đã biết theo mức
-độ rủi ro, xem dung lượng từng ổ đĩa, tìm tệp lớn. **Mặc định xóa qua Thùng rác** (có thể khôi phục - từ v1.32.0 CHỈ áp dụng cho
+độ rủi ro, xem dung lượng từng ổ đĩa, liệt kê ứng dụng (kể cả đã xóa còn sót tệp, từ v1.34.0). **Mặc định xóa qua Thùng rác** (có thể khôi phục - từ v1.32.0 CHỈ áp dụng cho
 tệp của người dùng; bộ nhớ đệm/tệp tạm tự tạo lại được xóa hẳn để giải phóng thật, xem mục 4zzk),
 không xóa vĩnh viễn trừ khi người dùng chủ động bật tùy chọn đó.
 
@@ -316,8 +318,7 @@ cảnh báo không thể hoàn tác).
   % đã dùng); bảng hạng mục có checkbox/tên/mức rủi ro (màu)/số mục/dung lượng, tick sẵn theo rủi ro;
   nút Quét chạy `CleanupScanner` và đổ bảng dần theo tín hiệu; nút Dọn dẹp xác nhận rồi chạy
   `CleanupExecutor`, có checkbox "Xóa vĩnh viễn" mặc định TẮT; quét lại tự động sau khi dọn xong.
-- **Tìm tệp lớn** (`LargeFilesTab`): chọn ổ đĩa hoặc thư mục bất kỳ (duyệt tay), ngưỡng kích thước tối
-  thiểu (MB), quét bằng `LargeFileScanner`; chọn nhiều dòng để mở thư mục chứa hoặc xóa vào Thùng rác.
+- **Ứng dụng** (`AppsTab`, từ v1.34.0 - thay tab "Tìm tệp lớn"): xem mục 4zzp.
 - **Tìm tệp trùng lặp** (`DuplicateFilesTab`): chọn 1 thư mục, ngưỡng kích thước tối thiểu (KB), quét
   bằng `DuplicateFinder` (nhóm theo kích thước rồi hash SHA-256 nội dung để xác nhận trùng thật); kết
   quả báo về MỘT LẦN khi quét xong (không phát từng nhóm một - xem phần hiệu năng bên dưới), đã sắp xếp
@@ -398,7 +399,7 @@ trình duyệt.)
   sang tiếng Việt thay vì hiện hex thô. Test hồi quy mô phỏng đúng tình huống: 1 tệp "biến mất" giữa
   danh sách, xác nhận 2 tệp còn lại vẫn xóa được và toàn bộ vẫn báo thành công.
 - `DiskSpaceInfo`: đọc dung lượng ổ đĩa thật (QStorageInfo, chỉ đọc, an toàn) - xác nhận trên máy này.
-- `LargeFileScanner`: tìm tệp lớn theo ngưỡng, sắp xếp giảm dần, giới hạn số kết quả - test bằng tệp giả.
+- `LargeFileScanner`: tìm tệp lớn theo ngưỡng, sắp xếp giảm dần, giới hạn số kết quả - test bằng tệp giả (v1.34.0: không còn tab, lõi vẫn giữ).
 - `DuplicateFinder`: nhóm theo kích thước thật của writeFile (toàn ký tự giống nhau), xác nhận tệp cùng
   kích thước nhưng khác nội dung KHÔNG bị coi là trùng (bước hash hoạt động đúng), ngưỡng tối thiểu lọc
   đúng, `wastedBytes()` tính đúng, dừng giữa chừng/thư mục không tồn tại không crash. Cũng loại symlink
@@ -422,7 +423,7 @@ trình duyệt.)
   trạng thái ban đầu (bảng rỗng, chưa hiện progress bar, "Xóa vĩnh viễn" mặc định tắt, khu vực đổi kích
   thước phân vùng ẩn cho tới khi chọn 1 dòng). `PartitionTab` liệt kê phân vùng THẬT khi dựng UI (chỉ
   đọc, an toàn) - test xác nhận bảng có dữ liệu thật trên máy build. **Cố ý KHÔNG** bấm nút Quét ở
-  CleanupTab/LargeFilesTab/DuplicateFilesTab (đụng `%TEMP%`/`%WINDIR%`/cần chọn thư mục thật) và KHÔNG
+  CleanupTab/AppsTab/DuplicateFilesTab (đụng `%TEMP%`/`%WINDIR%`/duyệt AppData thật/cần chọn thư mục thật) và KHÔNG
   BAO GIỜ test đổi kích thước phân vùng thật - đã tự kiểm tra tay bằng quét/tra cứu thật trên máy build
   (ảnh chụp UI từng tab) trước khi phát hiện và sửa các lỗi `.lnk`/`-Command -`/CLIXML nói trên.
 
@@ -3671,6 +3672,56 @@ ngay, không tháo/dời/dừng gì):
 **CHƯA kiểm chứng**: "Buộc tháo ổ" trên ổ D: thật (NVMe) của người dùng; driver nào thực sự chặn khóa ổ. Lời khuyên cho người dùng: đóng VS Code/
 Claude/terminal đang mở thư mục trên D:, bấm "Buộc tháo ổ rồi thử lại"; nếu vẫn lỗi thì khởi động lại và dời ngay.
 
+## 4zzp. Disk Cleanup: tab "Ứng dụng" (thay "Tìm tệp lớn") + cửa sổ dời phân vùng ít chữ + bỏ ô THỬ NGHIỆM (v1.34.0, 2026-12-01)
+
+**Yêu cầu người dùng** (kèm 3 ảnh): (1) cửa sổ dời phân vùng quá nhiều chữ (banner dài, cả đoạn "Đã kiểm kỹ mà KHÔNG thấy...", thông báo lỗi lặp lại ở nhãn và hộp thoại) -
+"tối ưu giao diện để chữ ít thôi"; (2) xóa ô "Bật dời phân vùng / kéo mép trái (THỬ NGHIỆM...)" - "auto là phải thay đổi real và full rồi"; (3) "bỏ tab tìm tệp lớn, thay bằng tab
+giống kiểu programs trong control panel hay trong setting, liệt kê toàn bộ ứng dụng ... để tôi xem nó có liệt kê các ứng dụng đã xóa không (xóa nhưng vẫn còn file của ứng dụng đó -> phải xác
+định được các file này của ứng dụng nào, từ đâu mà ra)".
+
+**(2) Bỏ ô THỬ NGHIỆM.** Xóa `m_experimentalCheck` + nhánh trong `moveSupportReason()`; dời/kéo mép trái luôn bật khi đủ điều kiện (Administrator, không có nhật ký dở dang, loại phân vùng
+dời được). Test `partitionMoveExperimentalCheck` đổi thành "KHÔNG còn ô" + kiểm lý do còn lại là quyền Administrator. (Đã chạy thật 218/0 x2 trên VHDX ở v1.33.2; ổ D: thật của người dùng
+vẫn chưa dời được vì thứ giữ ổ ở mức driver - xem 4zzo.)
+
+**(1) Cửa sổ dời phân vùng gọn.** `PartitionRunWindow`: banner đầu 1 dòng; `compactPlanText()` giữ 2 dòng đầu + gộp các bước thành "Các bước: 1) ...   →   2) ..." (bỏ ngoặc chú thích, đủ
+nội dung ở tooltip); tóm tắt "ai đang giữ ổ" 1-2 dòng + nút "▸ Chi tiết" mở nhãn `runHoldersDetail` (driver lọc kèm giải thích, số tệp đã kiểm, tiến trình không đọc được, ghi chú WSL, cách
+tắt pagefile...); nút ngắn ("🔄 Thử lại", "⏸ Tạm dừng", "🔍 Ai đang giữ ổ D:"); `shortMessage()` chỉ hiện dòng đầu (<= 150 ký tự) của thông báo kết quả, đủ nội dung ở tooltip và hộp thoại;
+`PartitionMover` rút gọn thông báo "Không khóa được ổ".
+
+**(3) Tab "Ứng dụng"** (`AppsTab`; lõi `engine/AppInventory.*`, luồng `engine/AppScanner.*`; `LargeFilesTab` xóa, `LargeFileScanner` giữ vì còn test). Chỉ đọc. Ba giai đoạn:
+1. **Registry + Store**: `HKLM\...\Uninstall` (64 và 32-bit, gộp trùng), `HKCU\...\Uninstall`; bỏ mục không có `DisplayName` (như Control Panel), đánh dấu `isUpdate` (KB.../ParentKeyName) và
+   `SystemComponent`. Thư mục cài = `InstallLocation`, nếu trống/là tệp thì thư mục của `DisplayIcon` rồi của tệp gỡ (bỏ `Package Cache`, `Installer`, `Common Files`, thư mục Windows - đo thật: nhiều
+   bộ cài nhóm khai bộ gỡ trong `ProgramData\Package Cache\{GUID}` nên suy sai thư mục cài). Store: `HKCU\...\AppModel\Repository\Packages` (bỏ gói tài nguyên, gộp theo tên+phiên bản), tên hiển thị
+   `ms-resource` đổi ra tên thật bằng `SHLoadIndirectString` (đo thật: "Movies & TV", "Windows Calculator"...); gói hệ thống/khung chạy (VCLibs, GUID, Windows.*...) ẩn mặc định. **Mục gỡ cài đặt hỏng**:
+   thư mục cài khai báo mà không còn, hoặc không biết thư mục mà bộ gỡ/tệp chạy cũng mất; còn thư mục mà mất mỗi bộ gỡ thì VẪN là "Đang cài" kèm ghi chú (đo thật: Python 3.11 và Viber mất bộ cài khỏi Package Cache
+   nhưng ứng dụng còn).
+2. **Thư mục** (`scanFolders`): duyệt thư mục cấp 1 của Program Files, Program Files (x86), `Local\Programs` (gốc "chương trình") rồi AppData Local/Roaming/LocalLow, ProgramData. Thư mục tên đã biết của Windows/
+   công cụ bị bỏ (`isNeverFolder` = `LeftoverFinder::isNeverCandidate` + danh sách thành phần Windows trong Program Files/ProgramData); thư mục khớp ứng dụng đã đăng ký (cùng bộ khóa tên với `LeftoverFinder`) bị bỏ.
+   Thư mục ở gốc "chương trình" CÓ tệp chạy mà không khớp = **ứng dụng chạy thẳng** (nhận diện bằng VERSIONINFO, ngày tạo thư mục, dung lượng đo sẵn; thành phần của chính Windows như RUXIM ẩn mặc định); dữ liệu
+   AppData cùng tên của nó không bị coi là sót. Còn lại = **ứng dụng đã xóa còn sót**. Nhận diện + bằng chứng cho từng thư mục: (a) VERSIONINFO của tối đa 6 tệp chạy nông nhất (`pickIdentity`: ProductName
+   xuất hiện nhiều nhất, ưu tiên khác "Operating System" của Windows) -> tên/nhà phát hành/phiên bản; (b) **MuiCache** (`HKCU\...\Shell\MuiCache`, đọc bằng API registry vì tên giá trị chứa `\`) - Windows từng chạy
+   tệp trong thư mục này với tên gì; (c) **lối tắt Start Menu** còn trỏ vào (đọc đích .lnk); (d) **khóa registry cùng tên** (HKCU\Software, HKLM\SOFTWARE, WOW6432Node: tên thư mục/hãng/sản phẩm); (e) **bộ gỡ**
+   `unins*.exe`/`uninstall*.exe` còn lại. Các thư mục cùng tên ở nhiều nơi (Local + Roaming + ProgramData) gộp một ứng dụng. Độ tin cậy: số bằng chứng độc lập (0-1 thấp/vừa, >= 2 cao). Còn tệp chạy trong thư
+   mục sót -> cảnh báo "có thể là ứng dụng chạy thẳng chứ chưa chắc đã xóa". Ngưỡng dung lượng tối thiểu mặc định 0 (liệt kê hết, lớn nhất trước).
+3. **Đo dung lượng thật** (`measureSizes`): duyệt thư mục cài từng ứng dụng (bỏ gốc ổ/thư mục được bảo vệ/mục hỏng/Store, đo một lần cho nhiều mục cùng thư mục) - hiện dần, không làm bảng nhảy dòng.
+
+Giao diện: lọc (Tất cả / Đang cài / Chạy thẳng / Đã xóa còn sót / Mục hỏng), tìm kiếm, "Cả thành phần hệ thống/bản cập nhật", sắp xếp bấm tiêu đề (mặc định: phần sót lên đầu, lớn nhất trước), khung chi tiết
+(`AppInventory::describe`), "Mở thư mục", "Chép đường dẫn", "Xóa phần sót vào Thùng rác" (chỉ dòng phần sót; qua `FsSafety::unsafe*Reason` + `RecycleBinOps::notRecyclableReason`, xác nhận, có thể khôi phục).
+`DiskCleanupWindow::isAnyOtherTabBusy`/`stopSafelyCancellableWorkForQuit`/`closeEvent` xử lý tab mới như tab quét cũ.
+
+**Bẫy đã gặp**: `QLatin1String` với chuỗi tiếng Việt khiến so khớp âm thầm không bao giờ đúng (2 chỗ: tìm "Các bước", tìm "Windows từng chạy") - dùng `QStringLiteral`; test dựng `PartitionRunWindow` mà
+quên `setQuietForTest(true)` làm `QMessageBox` chặn test vô hạn (đã giết tiến trình, thêm cờ).
+
+**Kiểm thật** (công cụ tay mới `app_inventory_real_check [--all] [--sizes] [--min-mb N] [--explain]`, chỉ đọc; `--explain` in vì sao từng thư mục được/không được coi là sót): máy này 189 mục (110 hiện: 42 Store,
+2 mục gỡ hỏng; 79 ẩn), 43 ứng dụng đo được 22,19 GB trong ~2 giây, 2 ứng dụng chạy thẳng (Bright SDK; RUXIM thuộc Windows), **25 ứng dụng đã xóa còn sót** 55,6 MB (ollama app, cache, ADPWebView, WinSparkle, Claude,
+V2VPN, Rufus, Wireshark, Conexant, Zoom, MPC-HC, rclone, UnrealEngine, QtCreator...; một số như "cache"/"Common"/"clangd" là thư mục dữ liệu không phải ứng dụng - độ tin cậy thấp). `ui_snapshot` với
+`UI_SNAPSHOT_APPS_SCAN=1` (bấm Quét thật, chỉ đọc) chụp tab/cửa sổ dời.
+
+**Test**: `diskcleanup_tests` 5006/0, `diskcleanup_ui_tests` 451/0, `partition_move_tests` 346/0, `disk_vpn_stress_tests` 7345/0.
+
+**CHƯA kiểm chứng**: độ chính xác của "đã xóa" ngoài máy này (suy đoán theo tên - xem độ tin cậy); nút "Xóa phần sót vào Thùng rác" chưa bấm thật (test cấm xóa); quét lại trên máy có hàng nghìn ứng dụng
+(thời gian đo dung lượng); ứng dụng cài vào ổ khác ngoài gốc đã liệt kê.
+
 ## 5. Build và chạy
 `build_app.bat` (cần Qt 6.11.1 MinGW tại `D:\Qt`, CMake, Ninja) → `build\OneForAll.exe`, tự đồng bộ
 sang `OneForAll_Release\` (bản `run_app.bat` chạy). Nếu có `vendor\scrcpy\` (xem `THIRD_PARTY.md` để
@@ -3854,6 +3905,7 @@ Quy tắc đứng nằm ở `CLAUDE.md` (gốc dự án). Tóm tắt - mỗi l�
 | 2026-10-22 | VPN: bỏ OpenVPN -> SSTP; sửa lỗi gốc quay số RAS; kết nối trực tiếp FortiGate/GlobalProtect (v1.19.31) | Mục 4zq. OpenVPN treo vì lời nhắc `ENTER PASSWORD:` không bị xóa khỏi bộ đệm (không gửi `hold release`) + rò `openvpn.exe` nâng quyền khi hết giờ -> gỡ hẳn. VPN Gate nối SSTP (RAS gốc, `<HostName>.opengw.net` khớp chứng chỉ Let's Encrypt). Lỗi gốc `VpnConnector`: mã 6 TẠM THỜI của `RasGetConnectStatusW` ở +16ms bị coi là thất bại -> mọi lần quay số qua app hỏng (cả "Lỗi 6" người dùng gặp từ đầu); `dwNotifierType` sửa lại 1 (v1.19.27 đổi nhầm 2). Đã đổi IP THẬT bằng code của app (VN -> Tokyo). Kết nối trực tiếp FortiGate SSL-VPN/GlobalProtect: client giao thức tự viết (PPP/LCP/IPCP, đăng nhập/OTP/cấu hình), adapter wintun.dll + iphlpapi, tiến trình phụ nâng quyền `--vpn-helper` (pipe + mã một lần, tự dọn khi pipe đóng), ghim vân tay chứng chỉ tự ký. `vpn_tests` 219/0, `vpn_ui_tests` 7/0, `vpn_direct_tests` 150/0 (mới; máy chủ FortiGate/GP giả đầu-cuối). Đã chạy thật: adapter wintun Admin 10/10, thăm dò 3/3 máy chủ thật (không đăng nhập). CHƯA kiểm chứng: đăng nhập + đường hầm bằng tài khoản cơ quan thật. Chỉ push code, KHÔNG tag/Release. |
 | 2026-10-22 | Lấy IP chậm sau khi nối VPN + rà giao diện bằng ảnh chụp thật (v1.19.32) | Mục 4zr. Kết nối HTTPS keep-alive cũ kẹt sau khi tuyến đổi -> 8 s rồi hủy; `clearConnectionCache()` + thử lại 1 lần -> 1093 ms. Công cụ `ui_snapshot` (offscreen hoặc kiểu gốc không hiện màn hình) rà 8 công cụ: sửa cắt chữ hàng điều khiển VPN Gate (2 hàng, NAT chỉ khi L2TP), ô Cổng, nút Android, nhóm ghép đôi Connect bị ép. Nhật ký chẩn đoán kết nối trực tiếp. vpn 219/7, vpn_direct 150, android 153/30, connect_ui 17. Chỉ push code, KHÔNG tag/Release. |
 | 2026-10-23..24 | Kết nối trực tiếp FortiClient IPsec: client IKEv1 tự viết (v1.19.33→39) | Mục 4zs-4zv. v1.19.33: kết nối trực tiếp CHẠY THẬT với FortiGate người dùng + lưu tài khoản + sửa DNS nội bộ. v1.19.34: GlobalProtect nộp HIP (sửa rớt ~60s). v1.19.35: GlobalProtect kênh ESP (gateway bắt buộc). **v1.19.36**: hồ sơ FortiClient IPsec (VPN_CVTLT) nối trực tiếp bằng client **IKEv1 tự viết** (`IkeCrypto`+`IsakmpMessage`+`IkeKeys`+`IkeSession`, dựa BCrypt): Aggressive+PSK+XAuth+Mode-config+Quick Mode+ESP; IKE+ESP chung socket UDP (NAT-T 4500). Test `ike_crypto_check` 47/0, `ike_session_check` 24/0 (bắt tay TRỌN VẸN offline với responder giả, khớp khóa ESP hai bên), `vpn_direct_tests` 357/0. **v1.19.37**: dò thật gateway (`ike_real_probe`, không đăng nhập) xác nhận gateway dùng **nhóm 20 ECP-384 + AES-256 + SHA-256 + XAUTHPSK + NAT-T** → thêm ECDH (nhóm 19/20/21) vào IkeCrypto, IkeSession chào nhiều transform + đọc transform gateway chọn; `ike_crypto_check` 59/0. **v1.19.38**: với PSK + tài khoản thật, `ike_real_connect` hoàn tất **bắt tay IKEv1 đầu-cuối THẬT** (Phase 1→XAuth→Mode-config cấp IP→Quick Mode→khóa ESP). Sửa: mã thuộc tính XAuth (STATUS=16527/MESSAGE=16524), PFS nhóm 20, nhiều transform ESP + đọc transform gateway chọn (AES-256-CBC+SHA1), đóng gói Tunnel(1) (FortiGate từ chối UDP-Tunnel 3/61443), proxy 0/0, ESP seq=1. **v1.19.39**: bắt gói (`pktmon`) so với FortiClient -> client+app nay khớp FortiClient trên dây (UDP 4500↔4500 từ cổng 4500, NAT-T từ msg1, NAT-D). Tầng DỮ LIỆU ESP VẪN CHẶN: gói ESP ra đúng (giống FortiClient) mà gateway im (thử 5 biến thể KEYMAT); SA đã cài; cần nhật ký phía FortiGate. Chỉ push code, KHÔNG tag/Release. |
+| 2026-12-01 | Disk Cleanup: tab "Ứng dụng" thay "Tìm tệp lớn" (cả ứng dụng ĐÃ XÓA còn sót tệp + bằng chứng từ đâu ra) + cửa sổ dời ít chữ + bỏ ô THỬ NGHIỆM (v1.34.0) | Mục 4zzp. `AppInventory`: registry + Store + chạy thẳng + mục gỡ hỏng + phần sót nhận diện bằng VERSIONINFO/MuiCache/lối tắt/registry/bộ gỡ, gộp nhiều nơi, độ tin cậy; đo dung lượng thật. Cửa sổ dời: tóm tắt ngắn + "Chi tiết". Bẫy: `QLatin1String` + tiếng Việt, quên quiet trong test. Công cụ tay `app_inventory_real_check`. |
 | 2026-11-25 | Dời phân vùng: chẩn đoán thật ổ D: không khóa được + driver lọc + nút buộc tháo nổi bật (v1.33.3) | Mục 4zzo. Quét HẾT 131.111 tệp/thư mục D: bằng Admin: chỉ phiên VS Code/Claude giữ, không PID 4, không độc quyền/VSS/ổ ảo -> chặn ở mức driver/tiến trình được bảo vệ. App liệt kê driver lọc (`fltmc instances`) kèm giải thích, nút "Buộc tháo ổ" đỏ khi không còn gì dừng được; công cụ tay `volume_lock_diagnose`. CHƯA kiểm buộc tháo trên D: thật. |
 | 2026-11-24 | Dời phân vùng: thứ giữ ổ vô hình + buộc tháo ổ + giữ chữ ổ MBR, kiểm thật VHDX (v1.33.2) | Mục 4zzn. Handle mở thẳng cả ổ (đọc thô) bị bỏ sót vì không hỏi được sê-ri/đường dẫn -> so tên đối tượng; thêm ánh xạ bộ nhớ + driver; nút "Buộc tháo ổ" (chkdsk /x, có xác nhận); MBR trả lại đúng chữ ổ (`decideDriveLetter`). Tham khảo GParted/KPMcore/ntfs-3g/Rufus. `partition_move_real_check` chạy THẬT lần đầu: GPT + MBR x 9 kịch bản, đợt 2 và 3 đều 218/0. `partition_move_tests` 346/0, `diskcleanup_tests` 4945/0, `diskcleanup_ui_tests` 403/0. CHƯA: ổ D: thật với EDR thật. |
 | 2026-11-24 | Dời phân vùng: kiểm KỸ ai đang giữ ổ (v1.33.1) | Mục 4zzm. Dừng hết bảng v1.33.0 vẫn không khóa được: thứ giữ ổ là nhân Windows/WSL/máy ảo/tiến trình được bảo vệ (máy build: 4 bản Linux WSL trên D:). Hỏi "PID nào đang mở" (FileProcessIdsUsingFileInformation, ~22 ms/tệp) cho tệp có khả năng bị giữ, song song, ~9,8 giây ổ D:; nút Tắt WSL / Tháo ổ ảo; gợi ý cho bản sao bóng/hive/pagefile. `diskcleanup_tests` 4918/0, `diskcleanup_ui_tests` 399/0, `partition_move_tests` 340/0. CHƯA: chạy thật với Admin, Tắt WSL/Tháo ổ ảo thật. |

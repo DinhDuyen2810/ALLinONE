@@ -158,17 +158,7 @@ void PartitionTab::buildUi()
     dangerBanner->setStyleSheet(DiskUi::bannerStyle("danger"));
     root->addWidget(dangerBanner);
 
-    // Dời phân vùng/kéo mép trái là tính năng MỚI ghi thẳng xuống đĩa: mặc định TẮT, người dùng phải chủ động tích (không lưu giữa các lần mở).
-    m_experimentalCheck = new QCheckBox("🧪 Bật dời phân vùng / kéo mép trái (THỬ NGHIỆM - ghi thẳng xuống đĩa, chưa kiểm chứng trên mọi loại đĩa; tôi hiểu có rủi ro mất dữ liệu và đã sao lưu)", this);
-    m_experimentalCheck->setObjectName("partitionMoveExperimentalCheck");
-    m_experimentalCheck->setStyleSheet("color: #9a6700; font-weight: 600; font-size: 12px;");
-    m_experimentalCheck->setCursor(Qt::PointingHandCursor);
-    connect(m_experimentalCheck, &QCheckBox::toggled, this, [this](bool) {
-        updateMoveSupport();
-        updateChangePreview();
-        m_resizeBtn->setEnabled(!m_loading && !isResizingNow() && resizeRequestBlockReason().isEmpty());
-    });
-    root->addWidget(m_experimentalCheck);
+    // v1.34.0: bỏ ô "THỬ NGHIỆM" (yêu cầu người dùng sau khi dời THẬT ổ D: thành công) - dời/kéo mép trái luôn bật khi đủ điều kiện.
 
     auto* topRow = new QHBoxLayout();
     m_refreshBtn = new QPushButton("🔄 Làm mới", this);
@@ -721,8 +711,6 @@ QString PartitionTab::moveSupportReason() const
         return "chưa chọn phân vùng";
     if (m_moveForcedForTest)
         return {};
-    if (!m_experimentalCheck || !m_experimentalCheck->isChecked())
-        return "tính năng đang ở chế độ THỬ NGHIỆM - tích ô \"Bật dời phân vùng / kéo mép trái (THỬ NGHIỆM)\" ở đầu tab để dùng";
     if (!PartitionManager::isElevated())
         return "cần chạy ứng dụng với quyền Administrator";
     if (m_pendingJournal)
