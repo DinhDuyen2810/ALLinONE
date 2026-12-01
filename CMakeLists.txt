@@ -320,7 +320,7 @@ add_library(diskcleanup_core STATIC
     src/tools/diskcleanup/engine/AppScanner.cpp
 )
 target_include_directories(diskcleanup_core PUBLIC src)
-target_link_libraries(diskcleanup_core PUBLIC Qt6::Core shell32 shlwapi advapi32 psapi ole32 version core_shared)
+target_link_libraries(diskcleanup_core PUBLIC Qt6::Core shell32 shlwapi advapi32 psapi ole32 version msi core_shared)
 
 # ---- Kiểm thử lõi Disk Cleanup: cmake --build build --target diskcleanup_tests ----
 add_executable(diskcleanup_tests EXCLUDE_FROM_ALL tests/diskcleanup_tests.cpp)

@@ -54,6 +54,20 @@ struct InstalledApp
     bool systemComponent{false};
     bool isUpdate{false};
     QString note;             // giải thích thêm (vd vì sao mục gỡ cài đặt bị coi là hỏng)
+    // --- Kiểm chéo bằng bằng chứng độc lập (verifyInstalled) ---
+    bool running{false};          // có tiến trình đang chạy từ thư mục cài / tệp chạy của ứng dụng
+    QStringList runningImages;    // "Viber.exe (PID 25052)" (tối đa vài mục)
+    bool uninstallerMissing{false}; // ứng dụng CÒN nhưng bộ gỡ cài đặt đã mất: nút "Gỡ cài đặt" của Windows sẽ lỗi
+    bool msiConfirmed{false};     // Windows Installer xác nhận sản phẩm (mã GUID) đang được cài
+    QStringList evidence;         // bằng chứng ứng dụng CÒN trên máy (đang chạy, lối tắt, tự khởi động, MSI...)
+    QStringList related;          // mục gỡ cài đặt KHÁC của cùng ứng dụng (cùng tên + nhà phát hành) - tránh nhầm là hai ứng dụng
+};
+
+/// Một tiến trình đang chạy (đường dẫn tệp chạy, dấu '/').
+struct RunningImage
+{
+    quint32 pid{0};
+    QString path;
 };
 
 /// Thư mục còn sót của một ứng dụng đã xóa.
@@ -112,6 +126,9 @@ struct Traces
     QHash<QString, QString> muiCompany;              // ... -> nhà phát hành (MuiCache ApplicationCompany)
     QList<QPair<QString, QString>> shortcuts;        // (đường dẫn .lnk, đích) của Start Menu
     QHash<QString, QStringList> registryChildren;    // "HKCU\\Software" -> tên khóa con (chữ thường) ...
+    QList<QPair<QString, QString>> runEntries;       // (tên giá trị, đường dẫn tệp chạy) của khóa Run - ứng dụng tự khởi động cùng Windows
+    QHash<QString, QString> appPaths;                // "viber.exe" (chữ thường) -> đường dẫn đầy đủ (khóa App Paths)
+    QList<RunningImage> running;                     // tiến trình đang chạy (ngoài thư mục Windows)
 };
 
 // ---------- Hàm thuần (test được) ----------
@@ -134,6 +151,8 @@ QString describe(const InstalledApp& app);
 QString describe(const LeftoverApp& app);
 QString sourceLabel(Source s);
 QString statusLabel(Status s);
+/// Nhãn đầy đủ của một ứng dụng: "Đang cài · đang chạy", "Đang cài · mất bộ gỡ", "Mục gỡ hỏng - ứng dụng đã mất"...
+QString statusLabel(const InstalledApp& app);
 
 // ---------- Đọc máy thật (chỉ đọc) ----------
 /// Đọc VERSIONINFO của một tệp chạy (rỗng nếu không có).
@@ -146,7 +165,19 @@ void measureSizes(QList<InstalledApp>& apps, const std::atomic_bool& stopFlag, c
                   const std::function<void(int, qint64)>& onMeasured = {});
 
 /// Tập khóa so khớp tên thư mục với ứng dụng đã đăng ký (tên hiển thị, nhà phát hành, tên khóa, tên thư mục cài, tên tệp chạy).
-QSet<QString> registeredKeys(const QList<InstalledApp>& apps);
+/// `running`: nếu có, thêm khóa của các tiến trình ĐANG CHẠY (ProductName, tên tệp chạy, tên thư mục chứa) - dữ liệu của ứng dụng đang chạy
+/// không bao giờ là "phần sót" dù ứng dụng không đăng ký gỡ cài đặt.
+QSet<QString> registeredKeys(const QList<InstalledApp>& apps, const QList<RunningImage>& running = {});
+
+/// Các tiến trình đang chạy (ngoài thư mục Windows), đường dẫn dấu '/'. Chỉ đọc; tiến trình không mở được (được bảo vệ/quyền cao hơn) bị bỏ qua.
+QList<RunningImage> listRunningImages();
+/// Đối chiếu từng mục gỡ cài đặt với bằng chứng ĐỘC LẬP (tiến trình đang chạy, lối tắt Start Menu, khóa Run/App Paths, MuiCache, thư mục cùng tên,
+/// Windows Installer, mục cùng ứng dụng) để KHÔNG gắn nhãn "hỏng/đã xóa" cho ứng dụng thực ra còn đó (vd Viber có 2 mục gỡ cài đặt, một mục mất bộ gỡ).
+/// Cập nhật status/installLocation/running/uninstallerMissing/evidence/related/note. Chỉ đọc.
+void verifyInstalled(QList<InstalledApp>& apps, const Traces& traces, const QList<Root>& roots, const std::atomic_bool& stopFlag);
+/// Lý do KHÔNG được xóa phần sót này (rỗng = được): đang có tiến trình chạy từ thư mục đó, hoặc tên khớp ứng dụng đã cài/đang chạy ở thời điểm HIỆN TẠI
+/// (quét có thể đã cũ). Gọi lại với dữ liệu MỚI ngay trước khi xóa.
+QString deleteBlockReason(const LeftoverApp& app, const QList<InstalledApp>& currentApps, const QList<RunningImage>& currentRunning);
 
 /// Gốc mặc định trên máy thật: AppData Local/Roaming/LocalLow, ProgramData, Program Files (x86), Local\Programs.
 QList<Root> defaultRoots();

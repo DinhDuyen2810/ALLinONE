@@ -40,11 +40,21 @@ void AppScanner::run()
         emit scanFinished(true);
         return;
     }
+    // Kiểm chéo từng mục với bằng chứng độc lập (tiến trình đang chạy, lối tắt, Run/App Paths, Windows Installer...) trước khi hiện: tránh gắn nhãn
+    // "hỏng/đã xóa" cho ứng dụng thực ra còn đó (vd Viber có 2 mục gỡ cài đặt).
+    emit progressText(QStringLiteral("Đang kiểm chéo ứng dụng với tiến trình đang chạy, lối tắt, Windows Installer..."));
+    const Traces traces = collectTraces();
+    const QList<Root> roots = defaultRoots();
+    verifyInstalled(apps, traces, roots, m_stopRequested);
+    if (m_stopRequested.load())
+    {
+        emit scanFinished(true);
+        return;
+    }
     emit installedReady(apps);
 
     emit progressText(QStringLiteral("Đang tìm ứng dụng chạy thẳng và phần sót của ứng dụng đã xóa..."));
-    const Traces traces = collectTraces();
-    const FolderScan scan = scanFolders(defaultRoots(), registeredKeys(apps), traces, m_stopRequested, protectedDirs, m_minLeftoverBytes,
+    const FolderScan scan = scanFolders(roots, registeredKeys(apps), traces, m_stopRequested, protectedDirs, m_minLeftoverBytes,
                                         [this](const QString& dir) { emit progressText(QStringLiteral("Đang xem ") + QDir::toNativeSeparators(dir)); });
     if (m_stopRequested.load())
     {

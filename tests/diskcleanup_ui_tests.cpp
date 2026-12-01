@@ -218,6 +218,63 @@ int main(int argc, char** argv)
             filter->setCurrentIndex(0);
             emit table->horizontalHeader()->sectionClicked(4);
             CHECK(table->item(0, 0)->text() == "Git"); // 300 MB lớn nhất
+            // ---- v1.34.1: kiểm chéo - Viber có 2 mục gỡ cài đặt cho MỘT ứng dụng đang chạy; mục mất bộ gỡ KHÔNG bị gọi là "đã xóa/hỏng" ----
+            {
+                InstalledApp vMsi, vBundle, ghost;
+                vMsi.id = "v1";
+                vMsi.name = "Viber";
+                vMsi.publisher = "Viber Media";
+                vMsi.version = "27.2.0.0";
+                vMsi.installLocation = "Z:/khong_ton_tai/Local/Viber";
+                vMsi.running = true;
+                vMsi.runningImages = {"Viber.exe (PID 25052)"};
+                vMsi.msiConfirmed = true;
+                vMsi.evidence = {"Đang chạy: Viber.exe (PID 25052).", "Windows Installer xác nhận sản phẩm {X} đang được cài trên máy này."};
+                vMsi.related = {"Viber 29.7.0.0 - Đang cài · đang chạy · mất bộ gỡ - Người dùng hiện tại"};
+                vBundle = vMsi;
+                vBundle.id = "v2";
+                vBundle.version = "29.7.0.0";
+                vBundle.uninstallerMissing = true;
+                vBundle.msiConfirmed = false;
+                vBundle.note = "Tệp gỡ cài đặt X không còn nên nút \"Gỡ cài đặt\" của Windows sẽ báo lỗi - nhưng ỨNG DỤNG VẪN CÒN.";
+                vBundle.related = {"Viber 27.2.0.0 - Đang cài · đang chạy - Windows (toàn máy)"};
+                ghost.id = "v3";
+                ghost.name = "Ghost Editor";
+                ghost.status = Status::BrokenEntry;
+                appsTab->setDataForTest({vMsi, vBundle, ghost}, {});
+                app.processEvents();
+                filter->setCurrentIndex(0);
+                CHECK(appsTab->visibleRowCount() == 3);
+                int rowMsi = -1, rowBundle = -1;
+                for (int r = 0; r < table->rowCount(); ++r)
+                    if (table->item(r, 0)->text() == "Viber")
+                        (table->item(r, 3)->text() == "27.2.0.0" ? rowMsi : rowBundle) = r;
+                CHECK(rowMsi >= 0 && rowBundle >= 0);
+                if (rowMsi >= 0 && rowBundle >= 0)
+                {
+                    CHECK(table->item(rowMsi, 1)->text() == "Đang cài · đang chạy");
+                    CHECK(table->item(rowBundle, 1)->text() == "Đang cài · đang chạy · mất bộ gỡ");
+                    CHECK(!table->item(rowBundle, 1)->text().contains("hỏng") && !table->item(rowBundle, 1)->text().contains("xóa"));
+                    CHECK(table->item(rowMsi, 1)->toolTip().contains("Windows Installer xác nhận") && table->item(rowBundle, 0)->toolTip().contains("1 mục gỡ cài đặt khác"));
+                    table->selectRow(rowBundle);
+                    const QString dv = detail->toPlainText();
+                    CHECK(dv.contains("[Đang cài · đang chạy · mất bộ gỡ]") && dv.contains("VẪN CÒN") && dv.contains("Cùng ứng dụng này còn có mục gỡ cài đặt khác") &&
+                          dv.contains("27.2.0.0") && dv.contains("KHÔNG phải ứng dụng khác"));
+                    CHECK(!delBtn->isEnabled()); // mục gỡ cài đặt không có nút xóa
+                }
+                // Mục hỏng THẬT vẫn là mục hỏng, không "đang chạy"
+                filter->setCurrentIndex(4);
+                CHECK(appsTab->visibleRowCount() == 1 && table->item(0, 0)->text() == "Ghost Editor");
+                // Bộ lọc "Đang chạy": chỉ ứng dụng đang chạy
+                filter->setCurrentIndex(5);
+                CHECK(filter->itemText(5) == "Đang chạy" && appsTab->visibleRowCount() == 2);
+                for (int r = 0; r < table->rowCount(); ++r)
+                    CHECK(table->item(r, 0)->text() == "Viber");
+                // Tóm tắt: đếm đang chạy, dung lượng một thư mục cài chỉ cộng MỘT lần
+                auto* summary = appsTab->findChild<QLabel*>("appsSummaryLabel");
+                CHECK(summary != nullptr && summary->text().contains("2 ứng dụng đang cài") && summary->text().contains("2 đang chạy") && summary->text().contains("1 mục gỡ cài đặt hỏng"));
+                filter->setCurrentIndex(0);
+            }
             appsTab->setDataForTest({}, {});
             CHECK(appsTab->visibleRowCount() == 0 && !delBtn->isEnabled());
         }

@@ -22,6 +22,7 @@
 #include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSet>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
@@ -126,7 +127,7 @@ void AppsTab::buildUi()
     m_filterCombo = new QComboBox(this);
     m_filterCombo->setObjectName("appsFilterCombo");
     m_filterCombo->setStyleSheet(DiskUi::inputStyle());
-    m_filterCombo->addItems({"Tất cả", "Đang cài", "Chạy thẳng (không đăng ký)", "Đã xóa - còn sót tệp", "Mục gỡ cài đặt hỏng"});
+    m_filterCombo->addItems({"Tất cả", "Đang cài", "Chạy thẳng (không đăng ký)", "Đã xóa - còn sót tệp", "Mục gỡ cài đặt hỏng", "Đang chạy"});
     connect(m_filterCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) { rebuildTable(); });
     top->addWidget(m_filterCombo);
 
@@ -355,8 +356,9 @@ void AppsTab::onHeaderClicked(int column)
 
 void AppsTab::updateSummary()
 {
-    int installed = 0, unreg = 0, broken = 0;
+    int installed = 0, unreg = 0, broken = 0, running = 0;
     qint64 installedBytes = 0;
+    QSet<QString> countedLocations;
     for (const InstalledApp& a : m_installed)
     {
         if (a.systemComponent || a.isUpdate)
@@ -367,16 +369,23 @@ void AppsTab::updateSummary()
             ++unreg;
         else
             ++installed;
-        installedBytes += a.sizeBytes;
+        if (a.running)
+            ++running;
+        const QString loc = a.installLocation.toLower();
+        if (loc.isEmpty() || !countedLocations.contains(loc))
+            installedBytes += a.sizeBytes;
+        if (!loc.isEmpty())
+            countedLocations.insert(loc);
     }
     qint64 leftoverBytes = 0;
     for (const LeftoverApp& l : m_leftovers)
         leftoverBytes += l.sizeBytes();
     if (!m_scanned)
         return;
-    m_summaryLabel->setText(QString("%1 ứng dụng đang cài (%2) · %3 chạy thẳng · %4 mục gỡ cài đặt hỏng · %5 ứng dụng đã xóa còn sót %6")
+    m_summaryLabel->setText(QString("%1 ứng dụng đang cài (%2, %3 đang chạy) · %4 chạy thẳng · %5 mục gỡ cài đặt hỏng · %6 ứng dụng đã xóa còn sót %7")
                                 .arg(installed)
                                 .arg(DiskUi::formatBytes(installedBytes))
+                                .arg(running)
                                 .arg(unreg)
                                 .arg(broken)
                                 .arg(m_leftovers.size())
@@ -414,6 +423,8 @@ void AppsTab::rebuildTable()
         if (filter == 3)
             continue;
         if (filter == 4 && a.status != Status::BrokenEntry)
+            continue;
+        if (filter == 5 && !a.running)
             continue;
         if (!matches({a.name, a.publisher, a.installLocation, a.version}))
             continue;
@@ -473,16 +484,25 @@ void AppsTab::rebuildTable()
         if (a.systemComponent || a.isUpdate)
             name->setForeground(QColor("#8c959f"));
         place(ColName, name);
-        QString st = AppInventory::statusLabel(a.status);
+        QString st = AppInventory::statusLabel(a);
         if (a.isUpdate)
             st = QStringLiteral("Bản cập nhật");
         else if (a.systemComponent)
-            st = QStringLiteral("Thành phần hệ thống");
+            st = a.running ? QStringLiteral("Thành phần hệ thống · đang chạy") : QStringLiteral("Thành phần hệ thống");
         auto* status = makeItem(st, QVariant::fromValue<qlonglong>(statusRank(a)));
-        if (a.status == Status::BrokenEntry)
+        if (a.status == Status::BrokenEntry || a.uninstallerMissing)
             status->setForeground(QColor("#9a6700"));
+        else if (a.running)
+            status->setForeground(QColor("#1a7f37"));
         else if (a.status == Status::Unregistered)
             status->setForeground(QColor("#0969da"));
+        if (!a.evidence.isEmpty())
+            status->setToolTip(QStringLiteral("Bằng chứng:\n• ") + a.evidence.join(QStringLiteral("\n• ")));
+        else if (!a.note.isEmpty())
+            status->setToolTip(a.note);
+        if (!a.related.isEmpty())
+            name->setToolTip(QStringLiteral("Ứng dụng này có %1 mục gỡ cài đặt khác cùng tên + nhà phát hành - xem khung chi tiết bên dưới để phân biệt.")
+                                 .arg(a.related.size()));
         place(ColStatus, status);
         place(ColPublisher, makeItem(a.publisher, a.publisher));
         place(ColVersion, makeItem(a.version, a.version));
@@ -594,6 +614,20 @@ void AppsTab::onDeleteLeftoverClicked()
             return;
         }
     const LeftoverApp app = m_leftovers[r.index];
+    {
+        // Kết quả quét có thể đã cũ (ứng dụng vừa được mở/cài sau lượt quét): đọc lại tiến trình đang chạy + danh sách ứng dụng ngay bây giờ.
+        QList<InstalledApp> current = AppInventory::listInstalled(qEnvironmentVariable("LOCALAPPDATA"));
+        for (const InstalledApp& a : m_installed)
+            if (a.source == AppInventory::Source::Unregistered)
+                current << a;
+        const QString block = AppInventory::deleteBlockReason(app, current, AppInventory::listRunningImages());
+        if (!block.isEmpty())
+        {
+            m_statusLabel->setText("⛔ Không xóa: " + block);
+            QMessageBox::warning(this, "Không xóa - có thể là ứng dụng đang dùng", block);
+            return;
+        }
+    }
     const QStringList protectedDirs = FsSafety::systemProtectedDirs();
     QStringList paths, skipped;
     qint64 total = 0;

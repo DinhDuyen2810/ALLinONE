@@ -4009,6 +4009,208 @@ int main(int argc, char** argv)
         // mô tả ứng dụng cài thủ công
         CHECK(describe(scan.unregistered.first()).contains("Chạy thẳng") && describe(scan.unregistered.first()).contains("tạo thư mục"));
 
+        // ---- verifyInstalled (v1.34.1): KHÔNG gắn nhãn "hỏng/đã xóa" cho ứng dụng thực ra còn - bài học Viber: 2 mục gỡ cài đặt (MSI toàn máy + bộ cài người dùng
+        //      mất bộ gỡ trong Package Cache) cho MỘT ứng dụng đang chạy ----
+        {
+            const QString vroot = base + "/Verify";
+            const QString viberDir = vroot + "/Local/Viber";
+            QDir().mkpath(viberDir);
+            QDir().mkpath(vroot + "/Programs/Suite");
+            QDir().mkpath(vroot + "/Local/MovedApp");
+            CHECK(QFile::copy(notepadSrc, viberDir + "/Viber.exe"));
+            CHECK(QFile::copy(notepadSrc, vroot + "/Programs/Suite/SuiteMain.exe"));
+            CHECK(QFile::copy(notepadSrc, vroot + "/Local/MovedApp/MovedApp.exe"));
+            writeFile(viberDir + "/data.bin", 500);
+            const QList<Root> vroots{{vroot + "/Programs", "Program Files", true}, {vroot + "/Local", "AppData\\Local", false}};
+
+            auto entry = [&](const QString& name, const QString& version, Source src, const QString& key) {
+                InstalledApp a;
+                a.name = name;
+                a.version = version;
+                a.publisher = "Test Media";
+                a.source = src;
+                a.registryKey = key;
+                a.id = key;
+                return a;
+            };
+            // Viber: bản MSI toàn máy (không biết vị trí) + bản bootstrapper người dùng (bộ gỡ đã mất khỏi Package Cache) -> cùng một ứng dụng đang chạy
+            InstalledApp msi = entry("Viber", "27.2.0.0", Source::MachineRegistry, "HKLM\\...\\Uninstall\\{11111111-2222-3333-4444-555555555555}");
+            msi.uninstallString = "MsiExec.exe /X{11111111-2222-3333-4444-555555555555}";
+            msi.systemComponent = true; // Control Panel ẩn mục này - vẫn phải kiểm chéo
+            InstalledApp bundle = entry("Viber", "29.7.0.0", Source::UserRegistry, "HKCU\\...\\Uninstall\\{35D83D3A-5917-4B2E-B7FE-C0DF9C94CAEE}");
+            bundle.exePath = vroot + "/PackageCache/ViberSetup.exe";
+            bundle.uninstallString = "\"" + vroot + "/PackageCache/ViberSetup.exe\" /uninstall";
+            bundle.status = Status::BrokenEntry; // đúng như listInstalled gán: vị trí không rõ + bộ gỡ mất
+            bundle.note = "Tệp gỡ cài đặt ... không còn - ứng dụng đã bị xóa thủ công (hoặc gỡ dở).";
+            // Mục THỰC SỰ đã xóa: thư mục khai báo không còn, không dấu vết nào khác
+            InstalledApp gone = entry("GoneApp", "1.0", Source::MachineRegistry, "HKLM\\...\\Uninstall\\GoneApp");
+            gone.installLocation = vroot + "/Programs/GoneApp";
+            gone.status = Status::BrokenEntry;
+            gone.note = "Thư mục cài đặt không còn.";
+            // Bộ gỡ mất + không vị trí + KHÔNG có bằng chứng nào -> vẫn là mục hỏng
+            InstalledApp nothing = entry("Nothing Special Tool", "2.0", Source::UserRegistry, "HKCU\\...\\Uninstall\\NothingSpecial");
+            nothing.uninstallString = "\"" + vroot + "/PackageCache/nothing-setup.exe\" /uninstall";
+            nothing.status = Status::BrokenEntry;
+            // Thư mục khai báo đã mất NHƯNG ứng dụng cùng tên đang chạy ở chỗ khác (đã di chuyển/cập nhật): vẫn "hỏng" nhưng ghi rõ
+            InstalledApp moved = entry("MovedApp", "3.0", Source::UserRegistry, "HKCU\\...\\Uninstall\\MovedApp");
+            moved.installLocation = vroot + "/Old/MovedApp";
+            moved.status = Status::BrokenEntry;
+            moved.note = "Thư mục cài đặt không còn.";
+            // Bộ cài nhóm (bundle) mất tệp gỡ + còn các thành phần MSI cùng tên
+            InstalledApp pyBundle = entry("Pyx 3.11.0 (64-bit)", "3.11", Source::UserRegistry, "HKCU\\...\\Uninstall\\{7f8381ad-2e42-4432-8de5-c7beebe1009f}");
+            pyBundle.uninstallString = "\"" + vroot + "/PackageCache/pyx.exe\" /uninstall";
+            pyBundle.status = Status::BrokenEntry;
+            InstalledApp pyCore = entry("Pyx 3.11.0 Core Interpreter (64-bit)", "3.11", Source::MachineRegistry, "HKLM\\...\\Uninstall\\{AAAAAAAA-0000-0000-0000-000000000001}");
+            pyCore.installLocation = vroot + "/Programs/Suite"; // thư mục có thật
+            // Ba mục dùng chung một thư mục cài (kiểu Microsoft Office): tiến trình của một mục KHÔNG làm cả ba "đang chạy"
+            InstalledApp suiteMain = entry("Suite", "1", Source::MachineRegistry, "HKLM\\...\\Uninstall\\Suite");
+            suiteMain.installLocation = vroot + "/Programs/Suite";
+            InstalledApp suiteProof = entry("Suite Proofing Tools", "1", Source::MachineRegistry, "HKLM\\...\\Uninstall\\SuiteProof");
+            suiteProof.installLocation = vroot + "/Programs/Suite";
+            InstalledApp suiteMui = entry("Suite Language Pack", "1", Source::MachineRegistry, "HKLM\\...\\Uninstall\\SuiteMui");
+            suiteMui.installLocation = vroot + "/Programs/Suite";
+            suiteMui.publisher = "Other Publisher"; // khác nhà phát hành: không bị coi là mục trùng của "Suite"
+
+            QList<InstalledApp> apps{msi, bundle, gone, nothing, moved, pyBundle, pyCore, suiteMain, suiteProof, suiteMui};
+            Traces vtr;
+            vtr.running.append({1234, viberDir + "/Viber.exe"});
+            vtr.running.append({1235, viberDir + "/Viber.exe"});
+            vtr.running.append({2222, vroot + "/Local/MovedApp/MovedApp.exe"});
+            vtr.running.append({3333, vroot + "/Programs/Suite/SuiteMain.exe"});
+            vtr.shortcuts.append({"C:/Users/x/Start Menu/Programs/Viber/Viber.lnk", viberDir + "/Viber.exe"});
+            vtr.runEntries.append({"Viber", viberDir + "/Viber.exe"});
+            verifyInstalled(apps, vtr, vroots, stop);
+            const InstalledApp &vMsi = apps[0], &vBundle = apps[1], &vGone = apps[2], &vNothing = apps[3], &vMoved = apps[4], &vPy = apps[5];
+            const InstalledApp &vSuite = apps[7], &vProof = apps[8], &vMui = apps[9];
+
+            // Viber: cả hai mục là ứng dụng CÒN và đang chạy, cùng một thư mục thật
+            CHECK(vMsi.status == Status::Installed && vBundle.status == Status::Installed);
+            CHECK(vMsi.installLocation == viberDir && vBundle.installLocation == viberDir);
+            CHECK(vMsi.running && vBundle.running && vBundle.runningImages.join(" ").contains("Viber.exe (PID 1234)"));
+            CHECK(!vMsi.uninstallerMissing && vBundle.uninstallerMissing);
+            CHECK(statusLabel(vMsi) == "Đang cài · đang chạy" && statusLabel(vBundle) == "Đang cài · đang chạy · mất bộ gỡ");
+            CHECK(vBundle.note.contains("VẪN CÒN") && vBundle.note.contains("Gỡ cài đặt"));
+            const QString vEv = vBundle.evidence.join("\n");
+            CHECK(vEv.contains("Đang chạy:") && vEv.contains("Lối tắt Start Menu") && vEv.contains("khóa Run") && vEv.contains("Thư mục"));
+            CHECK(vMsi.related.size() == 1 && vBundle.related.size() == 1 && vMsi.related.first().contains("29.7.0.0") && vBundle.related.first().contains("27.2.0.0"));
+            CHECK(describe(vBundle).contains("Cùng ứng dụng này còn có mục gỡ cài đặt khác") && describe(vBundle).contains("Bằng chứng ứng dụng CÒN"));
+            // Mục thật sự đã xóa vẫn bị đánh dấu hỏng, không "đang chạy"
+            CHECK(vGone.status == Status::BrokenEntry && !vGone.running && vGone.evidence.isEmpty() && statusLabel(vGone) == "Mục gỡ cài đặt hỏng");
+            CHECK(vNothing.status == Status::BrokenEntry && vNothing.installLocation.isEmpty() && !vNothing.running && vNothing.related.isEmpty());
+            // Đã di chuyển: vẫn hỏng nhưng ghi rõ ứng dụng cùng tên còn ở chỗ khác
+            CHECK(vMoved.status == Status::BrokenEntry && vMoved.note.contains("VẪN CÒN") && vMoved.installLocation == vroot + "/Old/MovedApp" && !vMoved.running);
+            CHECK(!vMoved.evidence.isEmpty());
+            // Bộ cài nhóm mất tệp gỡ nhưng còn thành phần: là ứng dụng còn, chỉ mất bộ gỡ
+            CHECK(vPy.status == Status::Installed && vPy.uninstallerMissing && vPy.evidence.join("\n").contains("thành phần"));
+            // Thư mục dùng chung: chỉ mục khớp tên tiến trình mới "đang chạy"
+            CHECK(vSuite.running && !vProof.running && !vMui.running);
+            CHECK(vSuite.related.isEmpty() && vProof.related.isEmpty() && vMui.related.isEmpty()); // khác tên/nhà phát hành -> không phải mục trùng
+            // Windows Installer: mã GUID không tồn tại -> không xác nhận
+            CHECK(!vMsi.msiConfirmed);
+            // Không có bằng chứng giả khi cờ dừng bật: danh sách giữ nguyên
+            {
+                QList<InstalledApp> again{bundle};
+                std::atomic_bool stopNow{true};
+                verifyInstalled(again, vtr, vroots, stopNow);
+                CHECK(again.first().status == Status::BrokenEntry);
+            }
+
+            // ---- scanFolders: thư mục có tiến trình ĐANG CHẠY không bao giờ là "ứng dụng đã xóa" ----
+            const QString g = vroot + "/G";
+            for (const QString& d : {g + "/Local/RunningApp", g + "/Roaming/Claudish", g + "/Roaming/DeadApp", g + "/Programs"})
+                QDir().mkpath(d);
+            CHECK(QFile::copy(notepadSrc, g + "/Local/RunningApp/RunningApp.exe"));
+            writeFile(g + "/Roaming/Claudish/settings.json", 400);
+            writeFile(g + "/Roaming/DeadApp/settings.json", 400);
+            const QList<Root> groots{{g + "/Programs", "Program Files", true}, {g + "/Local", "AppData\\Local", false}, {g + "/Roaming", "AppData\\Roaming", false}};
+            Traces gtr;
+            gtr.running.append({4444, g + "/Local/RunningApp/RunningApp.exe"});
+            gtr.running.append({5555, g + "/Elsewhere/app-1/claudish.exe"}); // ngoài các gốc quét: chỉ khóa tiến trình che được dữ liệu Roaming
+            const QSet<QString> gRunKeys = registeredKeys({}, gtr.running);
+            CHECK(gRunKeys.contains("claudish") && gRunKeys.contains("runningapp"));
+            const FolderScan gs = scanFolders(groots, registeredKeys({}), gtr, stop, {}, 0); // khóa tiến trình do scanFolders tự lấy từ traces.running
+            QSet<QString> gLeft;
+            for (const LeftoverApp& l : gs.leftovers)
+                for (const LeftoverFolder& f : l.folders)
+                    gLeft.insert(f.path);
+            CHECK(!gLeft.contains(g + "/Roaming/Claudish") && !gLeft.contains(g + "/Local/RunningApp"));
+            CHECK(gLeft.contains(g + "/Roaming/DeadApp")); // đối chứng: không chạy -> vẫn là phần sót
+            bool foundRunning = false;
+            for (const InstalledApp& u : gs.unregistered)
+                if (u.installLocation == g + "/Local/RunningApp")
+                {
+                    foundRunning = u.running && u.status == Status::Unregistered && u.runningImages.join(" ").contains("PID 4444") && u.note.contains("KHÔNG xóa") &&
+                                   statusLabel(u) == "Chạy thẳng · đang chạy";
+                }
+            CHECK(foundRunning);
+            // Đối chứng: không có tiến trình nào đang chạy -> cả hai thư mục đều là phần sót
+            const Traces gtrNone{};
+            const FolderScan gs2 = scanFolders(groots, registeredKeys({}), gtrNone, stop, {}, 0);
+            QSet<QString> gLeft2;
+            for (const LeftoverApp& l : gs2.leftovers)
+                for (const LeftoverFolder& f : l.folders)
+                    gLeft2.insert(f.path);
+            CHECK(gLeft2.contains(g + "/Local/RunningApp") && gLeft2.contains(g + "/Roaming/Claudish")); // chỉ nhờ tiến trình đang chạy mà hai thư mục này được giữ lại
+
+            // ---- deleteBlockReason: kiểm lại ngay trước khi xóa ----
+            LeftoverApp lo;
+            lo.name = "DeadApp";
+            LeftoverFolder lf;
+            lf.path = g + "/Roaming/DeadApp";
+            lo.folders << lf;
+            CHECK(deleteBlockReason(lo, {}, {}).isEmpty());
+            const QString blockRun = deleteBlockReason(lo, {}, {{777, g + "/Roaming/DeadApp/sub/dead.exe"}});
+            CHECK(blockRun.contains("Đang có tiến trình") && blockRun.contains("dead.exe") && blockRun.contains("PID 777"));
+            InstalledApp nowInstalled;
+            nowInstalled.name = "DeadApp Pro";
+            const QString blockApp = deleteBlockReason(lo, {nowInstalled}, {});
+            CHECK(blockApp.contains("khớp tên") && blockApp.contains("quét lại"));
+            // Có tiến trình cùng tên (ProductName/tên tệp) ở nơi khác cũng chặn xóa
+            CHECK(!deleteBlockReason(lo, {}, {{778, g + "/Elsewhere/deadapp.exe"}}).isEmpty());
+        }
+
+        // ---- Đọc thật (CHỈ ĐỌC): tiến trình đang chạy + dấu vết + kiểm chéo ----
+        {
+            const QList<RunningImage> runNow = listRunningImages();
+            const QString self = QDir::fromNativeSeparators(QCoreApplication::applicationFilePath());
+            bool hasSelf = false, allAbs = true, noWindows = true;
+            const QString winDir = FsSafety::windowsDirectory();
+            for (const RunningImage& r : runNow)
+            {
+                hasSelf = hasSelf || r.path.compare(self, Qt::CaseInsensitive) == 0;
+                allAbs = allAbs && r.path.size() > 3 && (r.path.at(1) == ':' || r.path.startsWith("//")) && !r.path.contains('\\') && r.pid != 0;
+                noWindows = noWindows && !r.path.startsWith(winDir + "/", Qt::CaseInsensitive);
+            }
+            CHECK(!runNow.isEmpty() && hasSelf && allAbs && noWindows);
+            // Khóa của chính tiến trình test có trong tập khóa
+            const QSet<QString> selfKeys = registeredKeys({}, runNow);
+            CHECK(selfKeys.contains(LeftoverFinder::normalizeName(QFileInfo(self).completeBaseName())));
+
+            const Traces realTr = collectTraces();
+            CHECK(!realTr.running.isEmpty());
+            bool appPathsOk = true;
+            for (auto it = realTr.appPaths.constBegin(); it != realTr.appPaths.constEnd(); ++it)
+                appPathsOk = appPathsOk && it.key() == it.key().toLower() && !it.value().isEmpty();
+            CHECK(appPathsOk);
+
+            QList<InstalledApp> realApps = listInstalled(qEnvironmentVariable("LOCALAPPDATA"));
+            const QList<InstalledApp> before = realApps;
+            verifyInstalled(realApps, realTr, defaultRoots(), stop);
+            CHECK(realApps.size() == before.size());
+            bool invariants = true;
+            for (int i = 0; i < realApps.size(); ++i)
+            {
+                const InstalledApp& a = realApps[i];
+                invariants = invariants && a.id == before[i].id && a.name == before[i].name;                              // không thêm/bớt/đổi mục
+                invariants = invariants && (!a.running || (a.status != Status::BrokenEntry && !a.runningImages.isEmpty())); // hỏng thì không "đang chạy"
+                invariants = invariants && (!a.uninstallerMissing || a.status == Status::Installed);
+                invariants = invariants && (a.status != Status::BrokenEntry || before[i].status == Status::BrokenEntry);   // không tự tạo thêm mục hỏng
+            }
+            CHECK(invariants);
+            std::printf("AppInventory that: %lld tien trinh dang chay, %lld muc Run, %lld App Paths\n", static_cast<long long>(runNow.size()),
+                        static_cast<long long>(realTr.runEntries.size()), static_cast<long long>(realTr.appPaths.size()));
+        }
+
         // ---- Đọc thật (CHỈ ĐỌC): registry + Store ----
         const QList<InstalledApp> real = listInstalled(qEnvironmentVariable("LOCALAPPDATA"));
         bool allNamed = true, allIds = true;

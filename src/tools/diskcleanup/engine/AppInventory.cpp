@@ -7,6 +7,8 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
 #include <QSettings>
 
@@ -15,6 +17,8 @@
 #include <vector>
 
 #include <windows.h>
+#include <msi.h>
+#include <psapi.h>
 #include <shlwapi.h>
 
 namespace AppInventory
@@ -255,6 +259,18 @@ QString statusLabel(Status s)
     return {};
 }
 
+QString statusLabel(const InstalledApp& a)
+{
+    QString s = statusLabel(a.status);
+    if (a.status == Status::BrokenEntry)
+        return s; // ứng dụng đã mất - không "đang chạy"
+    if (a.running)
+        s += QStringLiteral(" · đang chạy");
+    if (a.uninstallerMissing)
+        s += QStringLiteral(" · mất bộ gỡ");
+    return s;
+}
+
 qint64 LeftoverApp::sizeBytes() const
 {
     qint64 t = 0;
@@ -290,7 +306,7 @@ int LeftoverApp::exeCount() const
 QString describe(const InstalledApp& a)
 {
     QStringList l;
-    l << QStringLiteral("%1  [%2]").arg(a.name, statusLabel(a.status));
+    l << QStringLiteral("%1  [%2]").arg(a.name, statusLabel(a));
     if (!a.publisher.isEmpty())
         l << QStringLiteral("Nhà phát hành: %1").arg(a.publisher);
     if (!a.version.isEmpty())
@@ -310,6 +326,18 @@ QString describe(const InstalledApp& a)
         l << QStringLiteral("Lệnh gỡ cài đặt: %1").arg(a.uninstallString);
     if (!a.note.isEmpty())
         l << QStringLiteral("⚠ %1").arg(a.note);
+    if (!a.evidence.isEmpty())
+    {
+        l << QStringLiteral("Bằng chứng ứng dụng %1:").arg(a.status == Status::BrokenEntry ? QStringLiteral("(còn dấu vết)") : QStringLiteral("CÒN trên máy"));
+        for (const QString& e : a.evidence)
+            l << QStringLiteral("  • %1").arg(e);
+    }
+    if (!a.related.isEmpty())
+    {
+        l << QStringLiteral("Cùng ứng dụng này còn có mục gỡ cài đặt khác (đây KHÔNG phải ứng dụng khác - cẩn thận kẻo gỡ/xóa nhầm):");
+        for (const QString& e : a.related)
+            l << QStringLiteral("  • %1").arg(e);
+    }
     return l.join(QLatin1Char('\n'));
 }
 
@@ -579,7 +607,128 @@ void measureSizes(QList<InstalledApp>& apps, const std::atomic_bool& stopFlag, c
     }
 }
 
-QSet<QString> registeredKeys(const QList<InstalledApp>& apps)
+namespace
+{
+// VERSIONINFO của tệp chạy, nhớ theo (đường dẫn, kích thước, ngày sửa): đọc ~150 tiến trình nhiều lần trong một lượt quét sẽ chậm.
+ExeIdentity identityCached(const QString& path)
+{
+    static QMutex mutex;
+    static QHash<QString, ExeIdentity> cache;
+    const QFileInfo fi(path);
+    const QString key = path.toLower() + QLatin1Char('|') + QString::number(fi.size()) + QLatin1Char('|') + QString::number(fi.lastModified().toMSecsSinceEpoch());
+    {
+        QMutexLocker lock(&mutex);
+        const auto it = cache.constFind(key);
+        if (it != cache.constEnd())
+            return it.value();
+    }
+    const ExeIdentity id = readExeIdentity(path);
+    QMutexLocker lock(&mutex);
+    cache.insert(key, id);
+    return id;
+}
+
+// Đường dẫn thật (đúng hoa/thường như trên đĩa) của một tệp; rỗng nếu không mở được.
+QString realCasePath(const QString& path)
+{
+    const std::wstring w = QDir::toNativeSeparators(path).toStdWString();
+    HANDLE h = CreateFileW(w.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return {};
+    std::wstring buf(1024, L'\0');
+    DWORD n = GetFinalPathNameByHandleW(h, buf.data(), static_cast<DWORD>(buf.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (n >= buf.size())
+    {
+        buf.assign(n + 1, L'\0');
+        n = GetFinalPathNameByHandleW(h, buf.data(), static_cast<DWORD>(buf.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    }
+    CloseHandle(h);
+    if (n == 0 || n >= buf.size())
+        return {};
+    QString out = QString::fromWCharArray(buf.c_str(), static_cast<int>(n));
+    if (out.startsWith(QStringLiteral("\\\\?\\UNC\\")))
+        return {}; // đường dẫn mạng: không dùng
+    if (out.startsWith(QStringLiteral("\\\\?\\")))
+        out = out.mid(4);
+    return QDir::fromNativeSeparators(out);
+}
+
+// Khóa nhận diện của một tiến trình: ProductName, tên tệp chạy, tên thư mục chứa (>= 4 ký tự sau chuẩn hóa).
+QStringList imageKeys(const QString& path, const ExeIdentity& id)
+{
+    QStringList keys;
+    auto add = [&](const QString& raw) {
+        const QString k = LeftoverFinder::normalizeName(raw);
+        if (k.size() >= 4 && !keys.contains(k))
+            keys << k;
+    };
+    add(id.productName);
+    add(QFileInfo(path).completeBaseName());
+    add(QFileInfo(parentDir(path)).fileName());
+    return keys;
+}
+
+// Đánh dấu ứng dụng đang chạy nếu có tiến trình chạy từ thư mục cài (hoặc đúng tệp chạy khai báo).
+// strictKeys != nullptr: thư mục cài được nhiều mục gỡ cài đặt dùng chung (vd "Microsoft Office\\...") - chỉ tính tiến trình có ProductName/tên tệp/thư mục
+// khớp một khóa của ứng dụng này (tránh báo "Proofing Tools" đang chạy chỉ vì Outlook chạy cùng thư mục).
+void markRunning(InstalledApp& a, const QList<RunningImage>& running, const QSet<QString>* strictKeys = nullptr)
+{
+    a.running = false;
+    a.runningImages.clear();
+    if (a.installLocation.isEmpty() && a.exePath.isEmpty())
+        return;
+    QSet<QString> shown;
+    int total = 0;
+    for (const RunningImage& r : running)
+    {
+        const bool sameExe = !a.exePath.isEmpty() && r.path.compare(a.exePath, Qt::CaseInsensitive) == 0;
+        const bool inside = sameExe || startsWithDir(r.path, a.installLocation);
+        if (!inside)
+            continue;
+        if (strictKeys && !sameExe)
+        {
+            bool match = false;
+            for (const QString& k : imageKeys(r.path, identityCached(r.path)))
+                if (strictKeys->contains(k))
+                {
+                    match = true;
+                    break;
+                }
+            if (!match)
+                continue;
+        }
+        ++total;
+        const QString file = QFileInfo(r.path).fileName();
+        if (a.runningImages.size() < 4 && !shown.contains(file.toLower()))
+        {
+            shown.insert(file.toLower());
+            a.runningImages << QStringLiteral("%1 (PID %2)").arg(file).arg(r.pid);
+        }
+    }
+    a.running = total > 0;
+    if (total > a.runningImages.size())
+        a.runningImages << QStringLiteral("... tổng %1 tiến trình").arg(total);
+}
+
+// Khóa (ProductName, tên tệp, tên thư mục chứa) của mọi tiến trình đang chạy.
+QSet<QString> runningKeySet(const QList<RunningImage>& running)
+{
+    QSet<QString> keys;
+    QSet<QString> done;
+    for (const RunningImage& r : running)
+    {
+        const QString low = r.path.toLower();
+        if (done.contains(low))
+            continue;
+        done.insert(low);
+        for (const QString& k : imageKeys(r.path, identityCached(r.path)))
+            keys.insert(k);
+    }
+    return keys;
+}
+} // namespace
+
+QSet<QString> registeredKeys(const QList<InstalledApp>& apps, const QList<RunningImage>& running)
 {
     QStringList raw;
     for (const InstalledApp& a : apps)
@@ -594,7 +743,66 @@ QSet<QString> registeredKeys(const QList<InstalledApp>& apps)
         if (!a.exePath.isEmpty())
             raw << QFileInfo(a.exePath).completeBaseName();
     }
-    return LeftoverFinder::nameKeys(raw);
+    // Thư mục con cấp 1-2 trong thư mục cài của ứng dụng (vd D:\\Qt\\Tools\\QtCreator -> dữ liệu ProgramData\\QtCreator là của Qt Creator đang cài).
+    for (const InstalledApp& a : apps)
+    {
+        if (a.installLocation.isEmpty() || a.source == Source::Store || a.status == Status::BrokenEntry || isDriveRoot(a.installLocation))
+            continue;
+        const QStringList level1 = QDir(a.installLocation).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        int budget = 300;
+        for (const QString& d1 : level1)
+        {
+            if (--budget <= 0)
+                break;
+            raw << d1;
+            for (const QString& d2 : QDir(a.installLocation + QLatin1Char('/') + d1).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+            {
+                if (--budget <= 0)
+                    break;
+                raw << d2;
+            }
+        }
+    }
+    QSet<QString> keys = LeftoverFinder::nameKeys(raw);
+    // Tiến trình ĐANG CHẠY: dữ liệu AppData của nó là "đang dùng", không phải phần sót - kể cả khi ứng dụng không đăng ký gỡ cài đặt.
+    keys.unite(runningKeySet(running));
+    return keys;
+}
+
+QList<RunningImage> listRunningImages()
+{
+    QList<RunningImage> out;
+    const QString windowsDir = FsSafety::windowsDirectory();
+    std::vector<DWORD> pids(4096);
+    DWORD bytes = 0;
+    for (;;)
+    {
+        if (!EnumProcesses(pids.data(), static_cast<DWORD>(pids.size() * sizeof(DWORD)), &bytes))
+            return out;
+        if (bytes < pids.size() * sizeof(DWORD))
+            break;
+        pids.resize(pids.size() * 2);
+    }
+    const size_t count = bytes / sizeof(DWORD);
+    std::wstring buf(32768, L'\0');
+    for (size_t i = 0; i < count; ++i)
+    {
+        const DWORD pid = pids[i];
+        if (pid == 0 || pid == 4)
+            continue;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!h)
+            continue; // tiến trình được bảo vệ / quyền cao hơn: không đọc được
+        DWORD len = static_cast<DWORD>(buf.size());
+        if (QueryFullProcessImageNameW(h, 0, buf.data(), &len) && len > 0)
+        {
+            const QString p = QDir::fromNativeSeparators(QString::fromWCharArray(buf.c_str(), static_cast<int>(len)));
+            if (!p.isEmpty() && !startsWithDir(p, windowsDir))
+                out.append({static_cast<quint32>(pid), p});
+        }
+        CloseHandle(h);
+    }
+    return out;
 }
 
 QList<Root> defaultRoots()
@@ -689,6 +897,82 @@ Traces collectTraces()
     children(QStringLiteral("HKEY_CURRENT_USER\\Software"), QSettings::NativeFormat, QStringLiteral("HKCU\\Software"));
     children(QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE"), QSettings::Registry64Format, QStringLiteral("HKLM\\SOFTWARE"));
     children(QStringLiteral("HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node"), QSettings::Registry64Format, QStringLiteral("HKLM\\SOFTWARE\\WOW6432Node"));
+
+    // Ứng dụng tự khởi động cùng Windows (khóa Run) và khóa App Paths: bằng chứng độc lập rằng tệp chạy của ứng dụng còn đó.
+    auto expandEnv = [](const QString& in) {
+        if (!in.contains(QLatin1Char('%')))
+            return in;
+        const std::wstring w = in.toStdWString();
+        std::wstring out(4096, L'\0');
+        const DWORD n = ExpandEnvironmentStringsW(w.c_str(), out.data(), static_cast<DWORD>(out.size()));
+        return n > 0 && n <= out.size() ? QString::fromWCharArray(out.c_str()) : in;
+    };
+    struct RegView
+    {
+        HKEY root;
+        REGSAM view;
+    };
+    const RegView views[] = {{HKEY_CURRENT_USER, 0}, {HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY}, {HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY}};
+    for (const RegView& v : views)
+    {
+        HKEY run = nullptr;
+        if (RegOpenKeyExW(v.root, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ | v.view, &run) == ERROR_SUCCESS)
+        {
+            std::wstring name(16384, L'\0');
+            std::vector<BYTE> data(8192);
+            for (DWORD index = 0;; ++index)
+            {
+                DWORD nameLen = static_cast<DWORD>(name.size());
+                DWORD dataLen = static_cast<DWORD>(data.size());
+                DWORD type = 0;
+                const LONG rc = RegEnumValueW(run, index, name.data(), &nameLen, nullptr, &type, data.data(), &dataLen);
+                if (rc == ERROR_NO_MORE_ITEMS)
+                    break;
+                if (rc == ERROR_MORE_DATA)
+                {
+                    data.resize(dataLen + 2);
+                    --index;
+                    continue;
+                }
+                if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ))
+                    continue;
+                const QString cmd = expandEnv(QString::fromWCharArray(reinterpret_cast<const wchar_t*>(data.data()), static_cast<int>(dataLen / 2)).section(QChar(0), 0, 0));
+                const QString exe = exePathFromCommand(cmd);
+                if (!exe.isEmpty())
+                    t.runEntries.append({QString::fromWCharArray(name.c_str(), static_cast<int>(nameLen)), exe});
+            }
+            RegCloseKey(run);
+        }
+        HKEY ap = nullptr;
+        if (RegOpenKeyExW(v.root, L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths", 0, KEY_READ | v.view, &ap) == ERROR_SUCCESS)
+        {
+            std::wstring sub(512, L'\0');
+            for (DWORD index = 0;; ++index)
+            {
+                DWORD subLen = static_cast<DWORD>(sub.size());
+                if (RegEnumKeyExW(ap, index, sub.data(), &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+                    break;
+                HKEY k = nullptr;
+                if (RegOpenKeyExW(ap, sub.c_str(), 0, KEY_READ | v.view, &k) != ERROR_SUCCESS)
+                    continue;
+                std::wstring val(2048, L'\0');
+                DWORD sz = static_cast<DWORD>((val.size() - 1) * sizeof(wchar_t)), type = 0;
+                if (RegQueryValueExW(k, nullptr, nullptr, &type, reinterpret_cast<LPBYTE>(val.data()), &sz) == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ))
+                {
+                    const QString exe = QDir::fromNativeSeparators(expandEnv(QString::fromWCharArray(val.c_str()).trimmed()));
+                    QString clean = exe;
+                    if (clean.size() >= 2 && clean.startsWith(QLatin1Char('"')) && clean.endsWith(QLatin1Char('"')))
+                        clean = clean.mid(1, clean.size() - 2);
+                    if (!clean.isEmpty())
+                        t.appPaths.insert(QString::fromWCharArray(sub.c_str(), static_cast<int>(subLen)).toLower(), clean);
+                }
+                RegCloseKey(k);
+            }
+            RegCloseKey(ap);
+        }
+    }
+
+    t.running = listRunningImages();
     return t;
 }
 
@@ -745,6 +1029,7 @@ FolderScan scanFolders(const QList<Root>& roots, const QSet<QString>& registered
 {
     FolderScan result;
     QSet<QString> keys = registeredKeysIn;
+    const QSet<QString> runKeys = runningKeySet(traces.running); // dữ liệu AppData của ứng dụng ĐANG CHẠY (kể cả không đăng ký gỡ cài đặt) không phải phần sót
 
     struct Group
     {
@@ -782,6 +1067,16 @@ FolderScan scanFolders(const QList<Root>& roots, const QSet<QString>& registered
                 continue;
             if (LeftoverFinder::belongsToInstalled(name, keys))
                 continue;
+            // Có tiến trình ĐANG CHẠY từ thư mục này -> ứng dụng đang dùng (chạy thẳng), KHÔNG BAO GIỜ là "ứng dụng đã xóa".
+            QString runningExe;
+            for (const RunningImage& r : traces.running)
+                if (startsWithDir(r.path, dir))
+                {
+                    runningExe = r.path;
+                    break;
+                }
+            if (runningExe.isEmpty() && LeftoverFinder::belongsToInstalled(name, runKeys))
+                continue; // tên trùng một tiến trình đang chạy: dữ liệu của ứng dụng đang dùng
             if (!FsSafety::unsafeCleanupRootReason(dir, protectedDirs).isEmpty())
                 continue;
             if (progress)
@@ -795,7 +1090,7 @@ FolderScan scanFolders(const QList<Root>& roots, const QSet<QString>& registered
             for (const QString& exe : st.exes)
                 identities << readExeIdentity(exe);
 
-            if (root.programFiles && st.exeCount > 0)
+            if ((root.programFiles && st.exeCount > 0) || !runningExe.isEmpty())
             {
                 // Ứng dụng chạy thẳng/cài thủ công: thư mục có tệp chạy nhưng không khớp mục gỡ cài đặt nào.
                 const ExeIdentity id = pickIdentity(identities);
@@ -805,7 +1100,7 @@ FolderScan scanFolders(const QList<Root>& roots, const QSet<QString>& registered
                 a.publisher = id.companyName;
                 a.version = id.version;
                 a.installLocation = dir;
-                a.exePath = st.exes.isEmpty() ? QString() : st.exes.first();
+                a.exePath = st.exes.isEmpty() ? runningExe : st.exes.first();
                 a.source = Source::Unregistered;
                 a.status = Status::Unregistered;
                 a.sizeBytes = st.size;
@@ -815,6 +1110,13 @@ FolderScan scanFolders(const QList<Root>& roots, const QSet<QString>& registered
                 // Thành phần của chính Windows không đăng ký gỡ cài đặt (vd RUXIM của Windows Update): ẩn mặc định như thành phần hệ thống.
                 if (id.productName.contains(QLatin1String("Operating System"), Qt::CaseInsensitive) && id.companyName.contains(QLatin1String("Microsoft"), Qt::CaseInsensitive))
                     a.systemComponent = true;
+                markRunning(a, traces.running);
+                if (a.running)
+                {
+                    a.evidence << QStringLiteral("Đang chạy: %1 từ %2 - ứng dụng ĐANG DÙNG, không phải ứng dụng đã xóa.").arg(a.runningImages.join(QStringLiteral(", ")), QDir::toNativeSeparators(dir));
+                    if (!root.programFiles)
+                        a.note = QStringLiteral("Đang chạy từ thư mục này (không có mục gỡ cài đặt, nằm trong %1). KHÔNG xóa. Thư mục: %2").arg(root.label, QDir::toNativeSeparators(dir));
+                }
                 result.unregistered << a;
                 // Dữ liệu AppData cùng tên của nó là "đang dùng", không phải phần sót.
                 for (const QString& k : LeftoverFinder::nameKeys({name, a.name, a.publisher}))
@@ -965,5 +1267,383 @@ FolderScan scanFolders(const QList<Root>& roots, const QSet<QString>& registered
     std::sort(result.unregistered.begin(), result.unregistered.end(),
               [](const InstalledApp& x, const InstalledApp& y) { return x.name.compare(y.name, Qt::CaseInsensitive) < 0; });
     return result;
+}
+
+// ============================== Kiểm chéo bằng bằng chứng độc lập ==============================
+namespace
+{
+// "Python 3.11.0 (64-bit)" -> "Python"; "UniKey version 4.2 RC4" -> "UniKey": cắt từ từ đầu tiên bắt đầu bằng số / "version".
+QString nameWithoutVersion(const QString& name)
+{
+    QString n = name;
+    n.remove(QRegularExpression(QStringLiteral("\\(.*?\\)")));
+    QStringList keep;
+    for (const QString& tok : n.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts))
+    {
+        const QString low = tok.toLower();
+        if (tok.at(0).isDigit() || low == QLatin1String("version") || low == QLatin1String("ver") || (low.size() > 1 && low.at(0) == QLatin1Char('v') && low.at(1).isDigit()))
+            break;
+        keep << tok;
+    }
+    return keep.join(QLatin1Char(' '));
+}
+
+// Từ quá chung chung: không đủ cơ sở để gán một thư mục/lối tắt cho một ứng dụng chỉ vì trùng từ này.
+bool isGenericKey(const QString& k)
+{
+    static const QSet<QString> generic{QStringLiteral("microsoft"), QStringLiteral("windows"),   QStringLiteral("google"),    QStringLiteral("adobe"),
+                                       QStringLiteral("office"),    QStringLiteral("visual"),    QStringLiteral("studio"),    QStringLiteral("update"),
+                                       QStringLiteral("updater"),   QStringLiteral("driver"),    QStringLiteral("drivers"),   QStringLiteral("runtime"),
+                                       QStringLiteral("tools"),     QStringLiteral("tool"),      QStringLiteral("software"),  QStringLiteral("program"),
+                                       QStringLiteral("programs"),  QStringLiteral("setup"),     QStringLiteral("service"),   QStringLiteral("services"),
+                                       QStringLiteral("system"),    QStringLiteral("common"),    QStringLiteral("framework"), QStringLiteral("install"),
+                                       QStringLiteral("installer"), QStringLiteral("uninstall"), QStringLiteral("client"),    QStringLiteral("server"),
+                                       QStringLiteral("desktop"),   QStringLiteral("data"),      QStringLiteral("cache"),     QStringLiteral("security"),
+                                       QStringLiteral("network"),   QStringLiteral("manager"),   QStringLiteral("application"), QStringLiteral("applications")};
+    return generic.contains(k);
+}
+
+// Khóa so khớp một mục gỡ cài đặt với bằng chứng bên ngoài: tên đầy đủ, tên bỏ phần phiên bản, tên tệp chạy của DisplayIcon, tên khóa registry.
+QSet<QString> appKeysOf(const InstalledApp& a)
+{
+    QSet<QString> k;
+    auto add = [&](const QString& raw, bool checkGeneric) {
+        const QString n = LeftoverFinder::normalizeName(raw);
+        if (n.size() < 4 || (checkGeneric && isGenericKey(n)))
+            return;
+        k.insert(n);
+    };
+    add(a.name, true);
+    add(nameWithoutVersion(a.name), true);
+    if (!a.exePath.isEmpty() && !isUninstallerName(QFileInfo(a.exePath).fileName()))
+        add(QFileInfo(a.exePath).completeBaseName(), true);
+    const QString keyName = a.registryKey.section(QLatin1Char('\\'), -1);
+    if (a.source != Source::Store && !keyName.startsWith(QLatin1Char('{')))
+        add(keyName, true);
+    return k;
+}
+
+struct Footprint
+{
+    QString dir;                 // thư mục của ứng dụng (rỗng = không thấy)
+    QString exe;
+    QStringList evidence;
+};
+} // namespace
+
+void verifyInstalled(QList<InstalledApp>& apps, const Traces& traces, const QList<Root>& roots, const std::atomic_bool& stopFlag)
+{
+    const QString windowsDir = FsSafety::windowsDirectory();
+    auto inWindows = [&](const QString& p) { return !windowsDir.isEmpty() && (p.compare(windowsDir, Qt::CaseInsensitive) == 0 || startsWithDir(p, windowsDir)); };
+
+    // Thư mục quá rộng: không bao giờ coi là "thư mục của một ứng dụng".
+    QSet<QString> broad;
+    for (const Root& r : roots)
+        broad.insert(r.path.toLower());
+    for (const char* env : {"ProgramFiles", "ProgramFiles(x86)", "ProgramData", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "SystemDrive"})
+    {
+        const QString v = cleanDir(qEnvironmentVariable(env));
+        if (!v.isEmpty())
+            broad.insert(v.toLower());
+    }
+    const QString localApp = cleanDir(qEnvironmentVariable("LOCALAPPDATA"));
+    if (!localApp.isEmpty())
+        broad.insert((localApp + QStringLiteral("/Programs")).toLower());
+    if (!windowsDir.isEmpty())
+        broad.insert(windowsDir.toLower());
+    auto isBroad = [&](const QString& dir) { return dir.isEmpty() || isDriveRoot(dir) || broad.contains(dir.toLower()); };
+
+    auto okExe = [&](const QString& exe) {
+        if (exe.isEmpty() || !exe.endsWith(QLatin1String(".exe"), Qt::CaseInsensitive) || inWindows(exe) || isUninstallerName(QFileInfo(exe).fileName()))
+            return false;
+        if (isBroad(parentDir(exe)))
+            return false;
+        return FsSafety::existsNoFollow(exe);
+    };
+    // Tệp chạy nằm trong thư mục con "bin"/"app"... -> thư mục ứng dụng là cấp trên (nếu cấp trên không quá rộng).
+    auto appDirOf = [&](const QString& exe) {
+        QString d = parentDir(exe);
+        static const QStringList inner{QStringLiteral("bin"), QStringLiteral("app"), QStringLiteral("application"), QStringLiteral("x64"), QStringLiteral("x86"),
+                                       QStringLiteral("win64"), QStringLiteral("win32")};
+        if (inner.contains(QFileInfo(d).fileName(), Qt::CaseInsensitive))
+        {
+            const QString up = parentDir(d);
+            if (!isBroad(up))
+                d = up;
+        }
+        return d;
+    };
+
+    // Danh sách thư mục cấp 1 của các gốc "chương trình" + AppData\Local (đọc một lần).
+    QList<QPair<QString, QStringList>> programDirs;
+    for (const Root& r : roots)
+        if (r.programFiles || r.label == QLatin1String("AppData\\Local"))
+            programDirs.append({r.path, QDir(r.path).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden)});
+    auto firstExeIn = [&](const QString& dir) -> QString {
+        const QStringList direct = QDir(dir).entryList({QStringLiteral("*.exe")}, QDir::Files);
+        for (const QString& f : direct)
+            if (!isUninstallerName(f))
+                return dir + QLatin1Char('/') + f;
+        const QStringList subs = QDir(dir).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        int n = 0;
+        for (const QString& sub : subs)
+        {
+            if (++n > 20)
+                break;
+            for (const QString& f : QDir(dir + QLatin1Char('/') + sub).entryList({QStringLiteral("*.exe")}, QDir::Files))
+                if (!isUninstallerName(f))
+                    return dir + QLatin1Char('/') + sub + QLatin1Char('/') + f;
+        }
+        return {};
+    };
+
+    auto findFootprint = [&](const QSet<QString>& keys) -> Footprint {
+        Footprint fp;
+        auto hit = [&](const QString& exe, const QString& dir, const QString& why) {
+            if (fp.dir.isEmpty())
+            {
+                fp.dir = dir;
+                fp.exe = exe;
+            }
+            if (fp.evidence.size() < 6)
+                fp.evidence << why;
+        };
+        // 1. Tiến trình đang chạy (bằng chứng mạnh nhất).
+        int shownRunning = 0;
+        for (const RunningImage& r : traces.running)
+        {
+            if (shownRunning >= 1 || !okExe(r.path))
+                continue;
+            bool match = false;
+            for (const QString& k : imageKeys(r.path, identityCached(r.path)))
+                if (keys.contains(k))
+                {
+                    match = true;
+                    break;
+                }
+            if (!match)
+                continue;
+            ++shownRunning;
+            hit(r.path, appDirOf(r.path), QStringLiteral("Tiến trình %1 (PID %2) đang chạy từ %3 có tên sản phẩm/tệp/thư mục khớp tên ứng dụng.")
+                                              .arg(QFileInfo(r.path).fileName()).arg(r.pid).arg(QDir::toNativeSeparators(parentDir(r.path))));
+        }
+        // 2. Lối tắt Start Menu cùng tên (tên lối tắt hoặc tên thư mục chứa nó) và đích còn tồn tại.
+        int shownLinks = 0;
+        for (const auto& sc : traces.shortcuts)
+        {
+            if (shownLinks >= 2)
+                break;
+            const QString base = LeftoverFinder::normalizeName(QFileInfo(sc.first).completeBaseName());
+            const QString folder = LeftoverFinder::normalizeName(QFileInfo(parentDir(sc.first)).fileName());
+            if (!keys.contains(base) && !keys.contains(folder))
+                continue;
+            if (!okExe(sc.second))
+                continue;
+            ++shownLinks;
+            hit(sc.second, appDirOf(sc.second), QStringLiteral("Lối tắt Start Menu \"%1\" trỏ tới %2 (tệp còn tồn tại).")
+                                                   .arg(QDir::toNativeSeparators(sc.first.section(QLatin1Char('/'), -1)), QDir::toNativeSeparators(sc.second)));
+        }
+        // 3. Tự khởi động cùng Windows (khóa Run).
+        for (const auto& re : traces.runEntries)
+            if (keys.contains(LeftoverFinder::normalizeName(re.first)) && okExe(re.second))
+            {
+                hit(re.second, appDirOf(re.second), QStringLiteral("Tự khởi động cùng Windows (khóa Run \"%1\") trỏ tới %2 (tệp còn tồn tại).")
+                                                       .arg(re.first, QDir::toNativeSeparators(re.second)));
+                break;
+            }
+        // 4. App Paths (tên tệp chạy đã đăng ký với Windows).
+        for (auto it = traces.appPaths.constBegin(); it != traces.appPaths.constEnd(); ++it)
+        {
+            const QString exeKey = LeftoverFinder::normalizeName(QFileInfo(it.key()).completeBaseName());
+            if (keys.contains(exeKey) && okExe(it.value()))
+            {
+                hit(it.value(), appDirOf(it.value()), QStringLiteral("Windows có khóa App Paths cho %1 trỏ tới %2 (tệp còn tồn tại).").arg(it.key(), QDir::toNativeSeparators(it.value())));
+                break;
+            }
+        }
+        // 5. MuiCache: Windows từng chạy tệp này dưới tên ứng dụng.
+        for (auto it = traces.muiName.constBegin(); it != traces.muiName.constEnd(); ++it)
+            if (keys.contains(LeftoverFinder::normalizeName(it.value())) && okExe(it.key()))
+            {
+                const QString real = realCasePath(it.key());
+                const QString exe = real.isEmpty() ? it.key() : real;
+                hit(exe, appDirOf(exe), QStringLiteral("Windows từng chạy %1 dưới tên \"%2\" (MuiCache) và tệp còn tồn tại.").arg(QDir::toNativeSeparators(exe), it.value()));
+                break;
+            }
+        // 6. Thư mục cùng tên trong Program Files / Local\Programs / AppData\Local có tệp chạy.
+        for (const auto& pd : programDirs)
+        {
+            bool found = false;
+            for (const QString& name : pd.second)
+                if (keys.contains(LeftoverFinder::normalizeName(name)))
+                {
+                    const QString dir = QDir::cleanPath(pd.first + QLatin1Char('/') + name);
+                    const QString exe = firstExeIn(dir);
+                    if (exe.isEmpty())
+                        continue;
+                    hit(exe, dir, QStringLiteral("Thư mục %1 trùng tên ứng dụng và còn tệp chạy %2.").arg(QDir::toNativeSeparators(dir), QFileInfo(exe).fileName()));
+                    found = true;
+                    break;
+                }
+            if (found)
+                break;
+        }
+        return fp;
+    };
+
+    // Bước 1: Windows Installer xác nhận sản phẩm (mã GUID trong lệnh gỡ cài đặt).
+    static const QRegularExpression guidRe(QStringLiteral("\\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\}"));
+    for (InstalledApp& a : apps)
+    {
+        if (a.source == Source::Store || a.source == Source::Unregistered || a.isUpdate)
+            continue;
+        if (!a.uninstallString.contains(QLatin1String("msiexec"), Qt::CaseInsensitive))
+            continue;
+        const QRegularExpressionMatch m = guidRe.match(a.uninstallString);
+        if (!m.hasMatch())
+            continue;
+        const std::wstring guid = m.captured(0).toStdWString();
+        if (MsiQueryProductStateW(guid.c_str()) == INSTALLSTATE_DEFAULT)
+        {
+            a.msiConfirmed = true;
+            a.evidence << QStringLiteral("Windows Installer xác nhận sản phẩm %1 đang được cài trên máy này.").arg(m.captured(0));
+        }
+    }
+
+    // Bước 2: từng mục gỡ cài đặt - tìm bằng chứng ứng dụng còn trên máy, sửa nhãn "hỏng/đã xóa" nếu sai.
+    for (int i = 0; i < apps.size(); ++i)
+    {
+        if (stopFlag.load())
+            return;
+        InstalledApp& a = apps[i];
+        if (a.source == Source::Store || a.source == Source::Unregistered || a.isUpdate)
+            continue;
+
+        const bool declaredMissing = a.status == Status::BrokenEntry && !a.installLocation.isEmpty();
+        if (a.status != Status::BrokenEntry && !a.installLocation.isEmpty() && FsSafety::existsNoFollow(a.installLocation))
+            a.evidence << QStringLiteral("Thư mục cài đặt %1 còn trên đĩa.").arg(QDir::toNativeSeparators(a.installLocation));
+
+        if (a.installLocation.isEmpty() || a.status == Status::BrokenEntry)
+        {
+            const Footprint fp = findFootprint(appKeysOf(a));
+            if (!fp.dir.isEmpty() && declaredMissing)
+            {
+                // Thư mục khai báo đã mất nhưng ứng dụng cùng tên đang ở chỗ khác (đã cập nhật/di chuyển): mục này chỉ là dấu vết cũ.
+                a.note += QStringLiteral(" TUY NHIÊN ứng dụng cùng tên VẪN CÒN ở %1 (xem bằng chứng) - có thể đã được cập nhật/di chuyển, mục này chỉ là dấu vết cũ; đừng coi là đã xóa ứng dụng.")
+                              .arg(QDir::toNativeSeparators(fp.dir));
+                a.evidence = fp.evidence + a.evidence;
+            }
+            else if (!fp.dir.isEmpty())
+            {
+                a.installLocation = fp.dir;
+                if (a.exePath.isEmpty() || isUninstallerName(QFileInfo(a.exePath).fileName()) || !FsSafety::existsNoFollow(a.exePath))
+                    a.exePath = fp.exe;
+                a.evidence = fp.evidence + a.evidence;
+                if (a.status == Status::BrokenEntry)
+                {
+                    a.status = Status::Installed; // ứng dụng CÒN - chỉ bản ghi gỡ cài đặt (bộ gỡ/vị trí) thiếu
+                    a.note.clear();
+                }
+            }
+        }
+
+        // Bộ cài nhóm (bundle) mất tệp gỡ nhưng các thành phần MSI cùng tên vẫn đang cài (vd "Python 3.11.0 (64-bit)").
+        if (a.status == Status::BrokenEntry && a.installLocation.isEmpty())
+        {
+            QString base = a.name;
+            base.remove(QRegularExpression(QStringLiteral("\\(.*?\\)")));
+            base = base.trimmed();
+            QStringList siblings;
+            if (base.size() >= 5)
+                for (int j = 0; j < apps.size(); ++j)
+                {
+                    const InstalledApp& b = apps[j];
+                    if (j == i || b.source == Source::Store || b.source == Source::Unregistered)
+                        continue;
+                    if (b.name.startsWith(base + QLatin1Char(' '), Qt::CaseInsensitive) && b.status != Status::BrokenEntry && (b.msiConfirmed || b.status == Status::Installed))
+                        siblings << b.name;
+                }
+            if (!siblings.isEmpty())
+            {
+                a.status = Status::Installed;
+                a.note.clear();
+                a.evidence << QStringLiteral("Còn %1 thành phần cùng bộ cài đang cài (vd \"%2\") - đây là bộ cài nhóm (bundle), nay chỉ thiếu tệp gỡ.")
+                                  .arg(siblings.size())
+                                  .arg(siblings.first());
+            }
+        }
+
+        // Mất bộ gỡ cài đặt nhưng ứng dụng còn (đã xác nhận ở trên hoặc thư mục còn): ghi rõ để không xóa nhầm.
+        if (a.status == Status::Installed)
+        {
+            const QString uninstExe = exePathFromCommand(a.uninstallString);
+            const bool uninstIsMsi = a.uninstallString.contains(QLatin1String("msiexec"), Qt::CaseInsensitive);
+            if (!uninstIsMsi && !uninstExe.isEmpty() && !inWindows(uninstExe) && !FsSafety::existsNoFollow(uninstExe))
+            {
+                a.uninstallerMissing = true;
+                a.note = QStringLiteral("Tệp gỡ cài đặt %1 không còn nên nút \"Gỡ cài đặt\" của Windows sẽ báo lỗi - nhưng ỨNG DỤNG VẪN CÒN (xem bằng chứng bên dưới). Đừng xóa thư mục của nó.")
+                             .arg(QDir::toNativeSeparators(uninstExe));
+            }
+        }
+    }
+
+    // Bước 3: ứng dụng nào đang chạy? (Store cũng xét.)
+    QHash<QString, int> sharedCount; // bao nhiêu mục cùng một thư mục cài
+    for (const InstalledApp& a : apps)
+        if (a.status != Status::BrokenEntry && !a.isUpdate && !a.installLocation.isEmpty())
+            ++sharedCount[a.installLocation.toLower()];
+    for (InstalledApp& a : apps)
+    {
+        if (a.status == Status::BrokenEntry || a.isUpdate)
+            continue;
+        if (isBroad(a.installLocation))
+            continue;
+        const bool shared = sharedCount.value(a.installLocation.toLower()) >= 3;
+        const QSet<QString> keysForRun = shared ? appKeysOf(a) : QSet<QString>();
+        markRunning(a, traces.running, shared ? &keysForRun : nullptr);
+        if (a.running)
+            a.evidence.prepend(QStringLiteral("Đang chạy: %1.").arg(a.runningImages.join(QStringLiteral(", "))));
+    }
+
+    // Bước 4: nhiều mục gỡ cài đặt của CÙNG ứng dụng (cùng tên + nhà phát hành) - ví dụ Viber có bản MSI toàn máy và bản bootstrapper của người dùng.
+    QHash<QString, QList<int>> groups;
+    for (int i = 0; i < apps.size(); ++i)
+    {
+        const InstalledApp& a = apps[i];
+        if (a.source == Source::Store || a.source == Source::Unregistered || a.isUpdate)
+            continue;
+        groups[LeftoverFinder::normalizeName(a.name) + QLatin1Char('|') + a.publisher.trimmed().toLower()] << i;
+    }
+    for (auto it = groups.constBegin(); it != groups.constEnd(); ++it)
+    {
+        if (it.value().size() < 2)
+            continue;
+        for (int i : it.value())
+            for (int j : it.value())
+            {
+                if (i == j)
+                    continue;
+                const InstalledApp& b = apps[j];
+                apps[i].related << QStringLiteral("%1 %2 - %3 - %4\n      %5")
+                                       .arg(b.name, b.version, statusLabel(b), sourceLabel(b.source), b.registryKey);
+            }
+    }
+}
+
+QString deleteBlockReason(const LeftoverApp& app, const QList<InstalledApp>& currentApps, const QList<RunningImage>& currentRunning)
+{
+    for (const LeftoverFolder& f : app.folders)
+        for (const RunningImage& r : currentRunning)
+            if (startsWithDir(r.path, f.path))
+                return QStringLiteral("Đang có tiến trình chạy từ thư mục %1: %2 (PID %3). Đây là ứng dụng đang dùng, không phải ứng dụng đã xóa - KHÔNG xóa.")
+                    .arg(QDir::toNativeSeparators(f.path), QFileInfo(r.path).fileName()).arg(r.pid);
+    const QSet<QString> keys = registeredKeys(currentApps, currentRunning);
+    for (const LeftoverFolder& f : app.folders)
+    {
+        const QString folderName = f.path.section(QLatin1Char('/'), -1);
+        if (LeftoverFinder::belongsToInstalled(folderName, keys))
+            return QStringLiteral("Thư mục \"%1\" hiện khớp tên một ứng dụng đang cài hoặc đang chạy (kết quả quét có thể đã cũ) - hãy quét lại rồi kiểm tra trước khi xóa.").arg(folderName);
+    }
+    return {};
 }
 } // namespace AppInventory
