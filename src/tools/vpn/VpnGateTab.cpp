@@ -1,5 +1,6 @@
 #include "VpnGateTab.h"
 
+#include "ConnectivityPanel.h"
 #include "VpnUiStyle.h"
 #include "engine/VpnConnector.h"
 #include "engine/VpnController.h"
@@ -9,6 +10,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
 #include <QGroupBox>
 #include <QHostInfo>
 #include <QHBoxLayout>
@@ -227,10 +229,11 @@ void VpnGateTab::buildUi()
     m_countLabel->setWordWrap(true);
     actionRow->addWidget(m_countLabel, 1);
 
-    m_checkBtn = new QPushButton("🔎 Kiểm tra máy chủ", this);
+    m_checkBtn = new QPushButton("🔎 Kiểm tra kết nối", this);
     m_checkBtn->setStyleSheet(VpnUi::buttonStyle());
     m_checkBtn->setCursor(Qt::PointingHandCursor);
-    m_checkBtn->setToolTip("Kiểm tra máy chủ đang chọn có còn \"chạm\" được không (TCP 443) trước khi kết nối VPN.");
+    m_checkBtn->setToolTip("Mở cửa sổ kiểm tra kết nối: thử mở TCP tới máy chủ đang chọn (cổng 443) - hoặc một địa chỉ bất kỳ bạn nhập - để biết còn "
+                           "\"chạm\" được không và độ trễ, trước khi kết nối VPN.");
     connect(m_checkBtn, &QPushButton::clicked, this, &VpnGateTab::onCheckConnectivityClicked);
     actionRow->addWidget(m_checkBtn);
 
@@ -285,6 +288,18 @@ void VpnGateTab::buildUi()
     m_statusLabel->setWordWrap(true);
     m_statusLabel->setStyleSheet("color: #57606a; font-size: 12px;");
     root->addWidget(m_statusLabel);
+
+
+    // ---- Kiểm tra kết nối một máy chủ bất kỳ (trước v1.36.0 là tab riêng): cửa sổ phụ không chặn, mở bằng nút "Kiểm tra kết nối" ----
+    // Mở bằng cửa sổ phụ (không phải mục mở rộng ngay trong tab): tab này đã kín chỗ ở cỡ cửa sổ mặc định - bảng máy chủ sẽ bị ép mất.
+    m_connectivityDialog = new QDialog(this);
+    m_connectivityDialog->setObjectName("connectivityDialog");
+    m_connectivityDialog->setWindowTitle("Kiểm tra kết nối máy chủ");
+    auto* dlgLayout = new QVBoxLayout(m_connectivityDialog);
+    dlgLayout->setContentsMargins(14, 12, 14, 14);
+    m_connectivity = new ConnectivityPanel(m_connectivityDialog);
+    dlgLayout->addWidget(m_connectivity, 1);
+    m_connectivityDialog->resize(640, 340);
 }
 
 void VpnGateTab::onFetchClicked()
@@ -407,7 +422,7 @@ void VpnGateTab::updateButtons()
     m_connectBtn->setEnabled(!busy && !connected && s != nullptr);
     m_disconnectBtn->setVisible(connected);
     m_disconnectBtn->setEnabled(!busy && connected);
-    m_checkBtn->setEnabled(s != nullptr);
+    m_checkBtn->setEnabled(true); // luôn mở được: có dòng chọn thì điền sẵn IP, không thì để người dùng nhập địa chỉ bất kỳ
     m_ipv6GuardCheck->setEnabled(!busy && !connected); // quyết định lúc bấm Kết nối - đổi giữa phiên không có tác dụng
     if (m_natFixBtn)
         m_natFixBtn->setEnabled(!busy);
@@ -639,11 +654,27 @@ void VpnGateTab::onNatFixClicked()
 
 void VpnGateTab::onCheckConnectivityClicked()
 {
-    const VpnGateServer* s = selectedServer();
-    if (!s)
-        return;
-    // Thử cổng 443 (nhiều máy chủ VPN Gate có bật) làm chỉ báo máy chủ còn sống - xem ConnectivityTab.
-    emit checkConnectivityRequested(s->ip, 443);
+    // Có dòng đang chọn: điền sẵn IP máy chủ đó với cổng 443 (nhiều máy chủ VPN Gate có bật) làm chỉ báo còn sống - xem ConnectivityPanel.
+    // Chưa chọn dòng nào: vẫn mở cửa sổ để người dùng nhập địa chỉ bất kỳ (giữ nguyên địa chỉ lần trước).
+    if (const VpnGateServer* s = selectedServer())
+        m_connectivity->setTarget(s->ip, 443);
+    m_connectivityDialog->show();
+    m_connectivityDialog->raise();
+    m_connectivityDialog->activateWindow();
+}
+
+void VpnGateTab::showConnectivityCheck(const QString& host, quint16 port)
+{
+    m_connectivity->setTarget(host, port);
+    m_connectivityDialog->show();
+    m_connectivityDialog->raise();
+    m_connectivityDialog->activateWindow();
+}
+
+void VpnGateTab::hideSubWindows()
+{
+    if (m_connectivityDialog)
+        m_connectivityDialog->hide();
 }
 
 void VpnGateTab::onCheckLocationClicked()

@@ -1,4 +1,4 @@
-#include "RouteConflictsTab.h"
+#include "RouteConflictsPanel.h"
 
 #include "VpnUiStyle.h"
 #include "engine/VpnRouteConflicts.h"
@@ -18,7 +18,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
-RouteConflictsTab::RouteConflictsTab(RouteConflictModel* model, QWidget* parent)
+RouteConflictsPanel::RouteConflictsPanel(RouteConflictModel* model, QWidget* parent)
     : QWidget(parent)
     , m_model(model)
 {
@@ -26,25 +26,25 @@ RouteConflictsTab::RouteConflictsTab(RouteConflictModel* model, QWidget* parent)
     m_rebuildTimer = new QTimer(this);
     m_rebuildTimer->setSingleShot(true);
     m_rebuildTimer->setInterval(0);
-    connect(m_rebuildTimer, &QTimer::timeout, this, &RouteConflictsTab::rebuild);
+    connect(m_rebuildTimer, &QTimer::timeout, this, &RouteConflictsPanel::rebuild);
     if (m_model)
-        connect(m_model, &RouteConflictModel::changed, this, &RouteConflictsTab::scheduleRebuild);
+        connect(m_model, &RouteConflictModel::changed, this, &RouteConflictsPanel::scheduleRebuild);
     rebuild();
 }
 
-void RouteConflictsTab::buildUi()
+void RouteConflictsPanel::buildUi()
 {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(10, 10, 10, 10);
-    root->setSpacing(10);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(6);
 
+    // Chữ xám gọn 2 dòng.
     auto* hint = new QLabel(
-        "Khi nối NHIỀU VPN cùng lúc, nếu hai VPN cùng khai một mạng đích (route trùng) thì Windows chỉ dùng một. Mỗi route trùng "
-        "có một hàng ô tích: VPN được tích là VPN máy đang dùng cho route đó - tích VPN khác để chuyển ngay (không cần nối lại). "
-        "Mặc định ưu tiên VPN nối trước; lựa chọn của bạn được nhớ cho lần nối sau. Route không trùng nằm ở bảng dưới.",
+        "Hai VPN cùng khai một mạng đích (route trùng) thì Windows chỉ dùng một. VPN được tích = VPN máy đang dùng cho route đó - "
+        "tích VPN khác để chuyển ngay (không cần nối lại). Mặc định ưu tiên VPN nối trước; lựa chọn được nhớ cho lần nối sau.",
         this);
     hint->setWordWrap(true);
-    hint->setStyleSheet(VpnUi::bannerStyle("info"));
+    hint->setStyleSheet("color: #57606a; font-size: 12px;");
     root->addWidget(hint);
 
     auto* top = new QHBoxLayout();
@@ -106,23 +106,23 @@ void RouteConflictsTab::buildUi()
     root->addWidget(split, 1);
 }
 
-int RouteConflictsTab::duplicateRowCount() const
+int RouteConflictsPanel::duplicateRowCount() const
 {
     return m_dupTable ? m_dupTable->rowCount() : 0;
 }
 
-int RouteConflictsTab::uniqueRowCount() const
+int RouteConflictsPanel::uniqueRowCount() const
 {
     return m_uniqueTable ? m_uniqueTable->rowCount() : 0;
 }
 
-void RouteConflictsTab::scheduleRebuild()
+void RouteConflictsPanel::scheduleRebuild()
 {
     if (m_rebuildTimer && !m_rebuildTimer->isActive())
         m_rebuildTimer->start();
 }
 
-void RouteConflictsTab::rebuild()
+void RouteConflictsPanel::rebuild()
 {
     if (!m_model)
         return;
@@ -226,7 +226,7 @@ void RouteConflictsTab::rebuild()
     m_uniqueGroup->setTitle(QStringLiteral("📋 Route không trùng (%1)").arg(uniques.size()));
     if (cols.isEmpty())
     {
-        m_dupHint->setText("Chưa có VPN trực tiếp nào đang kết nối. Kết nối ở tab \"VPN đã cài sẵn\" (có thể nối nhiều VPN cùng lúc) - các route sẽ hiện ở đây.");
+        m_dupHint->setText("Chưa có VPN trực tiếp nào đang kết nối. Kết nối ở danh sách hồ sơ VPN (có thể nối nhiều VPN cùng lúc) - các route sẽ hiện ở đây.");
         m_dupHint->setVisible(true);
         m_dupTable->setVisible(false);
     }

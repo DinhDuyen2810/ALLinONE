@@ -11,24 +11,26 @@ class QTimer;
 class RouteConflictModel;
 
 /**
- * @brief Tab "Route trùng" (v1.35.0): khi nối NHIỀU VPN cùng lúc, hai VPN có thể cùng khai một mạng đích (vd 172.16.6.0/24) -
- * Windows chỉ dùng một route. Tab liệt kê các route trùng Ở TRÊN (mỗi hàng một mạng đích, mỗi VPN một cột ô tích: ô đang tích
+ * @brief Nội dung của cửa sổ phụ "Route trùng" (v1.35.0 là tab riêng; từ v1.36.0 mở bằng nút "Route trùng" của tab "VPN đã cài sẵn" - xem
+ * ThirdPartyVpnTab::routeDialog()): khi nối NHIỀU VPN cùng lúc, hai VPN có thể cùng khai một mạng đích (vd 172.16.6.0/24) -
+ * Windows chỉ dùng một route. Mục liệt kê các route trùng Ở TRÊN (mỗi hàng một mạng đích, mỗi VPN một cột ô tích: ô đang tích
  * = VPN mà máy đang dùng cho route đó; tích VPN khác để chuyển ngay, không cần nối lại) và các route không trùng Ở DƯỚI
  * (kèm ghi chú chồng lấn: route dài hơn thắng). Mặc định ưu tiên VPN nối trước; lựa chọn được nhớ cho lần sau.
  * Chỉ HIỂN THỊ + chọn: việc đổi metric thật do tab "VPN đã cài sẵn" chuyển xuống tiến trình phụ của từng VPN (xem RouteConflictModel).
+ * Số route trùng báo qua duplicateCountChanged() để tab chủ gắn cảnh báo lên nút/tiêu đề tab.
  */
-class RouteConflictsTab : public QWidget
+class RouteConflictsPanel : public QWidget
 {
     Q_OBJECT
 
 public:
-    explicit RouteConflictsTab(RouteConflictModel* model, QWidget* parent = nullptr);
+    explicit RouteConflictsPanel(RouteConflictModel* model, QWidget* parent = nullptr);
 
     int duplicateRowCount() const;
     int uniqueRowCount() const;
 
 signals:
-    /// Số route trùng thay đổi (cửa sổ dùng để gắn cảnh báo lên tiêu đề tab).
+    /// Số route trùng thay đổi (tab chủ dùng để gắn cảnh báo lên nút "Route trùng" và tiêu đề tab).
     void duplicateCountChanged(int count);
 
 private:

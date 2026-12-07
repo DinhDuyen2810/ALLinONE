@@ -1,7 +1,5 @@
 #include "VpnControlWindow.h"
 
-#include "ConnectivityTab.h"
-#include "RouteConflictsTab.h"
 #include "ThirdPartyVpnTab.h"
 #include "VpnGateTab.h"
 #include "VpnTab.h"
@@ -90,6 +88,11 @@ void VpnControlWindow::closeEvent(QCloseEvent* event)
         event->ignore();
         return;
     }
+    // Cửa sổ phụ ("Kiểm tra kết nối", "Route trùng") là cửa sổ độc lập - không tự ẩn theo cửa sổ cha.
+    if (m_vpnGateTab)
+        m_vpnGateTab->hideSubWindows();
+    if (m_thirdPartyTab)
+        m_thirdPartyTab->hideSubWindows();
     event->accept();
 }
 
@@ -101,30 +104,26 @@ void VpnControlWindow::buildUi()
 
     m_tabs = new QTabWidget(this);
     m_vpnGateTab = new VpnGateTab(this);
-    m_connectivityTab = new ConnectivityTab(this);
     m_vpnTab = new VpnTab(this);
     m_wireGuardTab = new WireGuardTab(this);
     m_thirdPartyTab = new ThirdPartyVpnTab(this);
-    // Nhiều VPN trực tiếp cùng lúc: tab "VPN đã cài sẵn" báo tuyến của từng VPN vào mô hình; tab "Route trùng" hiển thị + cho chọn VPN ưu tiên.
+    // Nhiều VPN trực tiếp cùng lúc: tab "VPN đã cài sẵn" báo tuyến của từng VPN vào mô hình và dựng mục "Route trùng" (hiển thị + chọn VPN ưu tiên) dưới danh sách.
     m_routeModel = new RouteConflictModel(this);
     m_routeModel->setStoreFile(AppPaths::profileFile(QStringLiteral("vpn_route_prefs.json")));
     m_thirdPartyTab->setRouteModel(m_routeModel);
-    m_routeTab = new RouteConflictsTab(m_routeModel, this);
-    // Tab đầu: "Đổi IP theo quốc gia" (máy chủ công cộng VPN Gate) - đúng trải nghiệm người dùng mong muốn
-    // (chọn quốc gia rồi kết nối). Tab "Kiểm tra kết nối" lọc nhanh máy chủ còn sống. Hai tab sau dành cho
-    // máy chủ người dùng tự khai báo/nhập cấu hình.
+    // 4 tab (từ v1.36.0; trước đó 6 - "Kiểm tra kết nối" và "Route trùng" ít chức năng nên được gộp vào tab chủ của chúng, mở bằng nút + cửa sổ phụ):
+    // "Đổi IP theo quốc gia" (máy chủ công cộng VPN Gate, chọn quốc gia rồi kết nối; nút "Kiểm tra kết nối" để lọc máy chủ còn sống),
+    // hai tab cho máy chủ người dùng tự khai báo/nhập cấu hình, và "VPN đã cài sẵn" (nút "Route trùng").
     m_tabs->addTab(m_vpnGateTab, "🌍  Đổi IP theo quốc gia");
-    m_tabs->addTab(m_connectivityTab, "🔎  Kiểm tra kết nối");
     m_tabs->addTab(m_vpnTab, "🔌  VPN hệ thống");
     m_tabs->addTab(m_wireGuardTab, "🔒  WireGuard");
     // VPN doanh nghiệp đã cài sẵn (FortiClient/GlobalProtect/OpenVPN/Cisco): phát hiện + mở client để kết nối.
     m_tabs->addTab(m_thirdPartyTab, "🏢  VPN đã cài sẵn");
-    m_tabs->addTab(m_routeTab, "🔀  Route trùng");
-    // Cảnh báo ngay trên tiêu đề tab khi có route trùng giữa các VPN đang nối.
-    connect(m_routeTab, &RouteConflictsTab::duplicateCountChanged, this, [this](int count) {
-        const int idx = m_tabs->indexOf(m_routeTab);
+    // Cảnh báo ngay trên tiêu đề tab khi có route trùng giữa các VPN đang nối (kể cả khi đang đứng ở tab khác).
+    connect(m_thirdPartyTab, &ThirdPartyVpnTab::duplicateRouteCountChanged, this, [this](int count) {
+        const int idx = m_tabs->indexOf(m_thirdPartyTab);
         if (idx >= 0)
-            m_tabs->setTabText(idx, count > 0 ? QStringLiteral("⚠  Route trùng (%1)").arg(count) : QStringLiteral("🔀  Route trùng"));
+            m_tabs->setTabText(idx, count > 0 ? QStringLiteral("⚠  VPN đã cài sẵn (%1 route trùng)").arg(count) : QStringLiteral("🏢  VPN đã cài sẵn"));
     });
     root->addWidget(m_tabs, 1);
 
@@ -132,11 +131,5 @@ void VpnControlWindow::buildUi()
     connect(m_vpnTab, &VpnTab::directProfileAdded, this, [this](QString name, int protocol) {
         m_thirdPartyTab->reloadAndSelect(name, protocol);
         m_tabs->setCurrentWidget(m_thirdPartyTab);
-    });
-
-    // Bấm "Kiểm tra kết nối" ở tab VPN Gate -> chuyển sang tab Kiểm tra kết nối với địa chỉ điền sẵn.
-    connect(m_vpnGateTab, &VpnGateTab::checkConnectivityRequested, this, [this](QString host, quint16 port) {
-        m_connectivityTab->setTarget(host, port);
-        m_tabs->setCurrentWidget(m_connectivityTab);
     });
 }

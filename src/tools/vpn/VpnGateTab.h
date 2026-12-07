@@ -10,8 +10,10 @@
 #include "model/VpnGateServer.h"
 #include "model/VpnProfile.h"
 
+class ConnectivityPanel;
 class QCheckBox;
 class QComboBox;
+class QDialog;
 class QLabel;
 class QPushButton;
 class QTableWidget;
@@ -50,10 +52,13 @@ public:
     /// Yêu cầu hủy, KHÔNG CHỜ - gọi từ VpnControlWindow::forceStopNow() lúc ứng dụng thoát ở nơi khác.
     void requestCancelNoWait();
 
-signals:
-    /// Người dùng muốn kiểm tra kết nối tới máy chủ đang chọn - VpnControlWindow chuyển sang tab "Kiểm tra
-    /// kết nối" và điền sẵn địa chỉ này (cổng 443 - chỉ báo máy chủ còn sống, xem ConnectivityTab).
-    void checkConnectivityRequested(QString host, quint16 port);
+    /// Mở cửa sổ phụ "Kiểm tra kết nối" (trước v1.36.0 là tab riêng) và điền sẵn địa chỉ này - không tự chạy phép thử.
+    /// Nút "Kiểm tra kết nối" gọi hàm này với máy chủ đang chọn + cổng 443 (chỉ báo máy chủ còn sống, xem ConnectivityPanel).
+    void showConnectivityCheck(const QString& host, quint16 port);
+    /// Cửa sổ phụ "Kiểm tra kết nối" (không chặn; tái dùng) - cho test/ảnh chụp.
+    QDialog* connectivityDialog() const { return m_connectivityDialog; }
+    /// Ẩn các cửa sổ phụ của tab (khi cửa sổ VPN đóng - cửa sổ phụ độc lập, không tự ẩn theo cửa sổ cha).
+    void hideSubWindows();
 
 private slots:
     void onFetchClicked();
@@ -98,6 +103,8 @@ private:
     QWidget* m_natRow{nullptr}; // hàng "Sửa lỗi L2TP sau NAT" - chỉ hiện khi chọn L2TP
     QLabel* m_statusLabel{nullptr};
     QLabel* m_countLabel{nullptr};
+    QDialog* m_connectivityDialog{nullptr};
+    ConnectivityPanel* m_connectivity{nullptr};
 
     QLabel* m_locationIpLabel{nullptr};
     QLabel* m_locationPlaceLabel{nullptr};

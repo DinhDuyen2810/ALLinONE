@@ -592,12 +592,12 @@ add_library(vpn_ui STATIC
     src/tools/vpn/WireGuardTab.cpp
     src/tools/vpn/VpnGateTab.h
     src/tools/vpn/VpnGateTab.cpp
-    src/tools/vpn/ConnectivityTab.h
-    src/tools/vpn/ConnectivityTab.cpp
+    src/tools/vpn/ConnectivityPanel.h
+    src/tools/vpn/ConnectivityPanel.cpp
     src/tools/vpn/ThirdPartyVpnTab.h
     src/tools/vpn/ThirdPartyVpnTab.cpp
-    src/tools/vpn/RouteConflictsTab.h
-    src/tools/vpn/RouteConflictsTab.cpp
+    src/tools/vpn/RouteConflictsPanel.h
+    src/tools/vpn/RouteConflictsPanel.cpp
     src/tools/vpn/VpnControlWindow.h
     src/tools/vpn/VpnControlWindow.cpp
 )

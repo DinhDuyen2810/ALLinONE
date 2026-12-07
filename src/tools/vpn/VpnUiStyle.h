@@ -32,6 +32,15 @@ inline QString dangerButtonStyle()
            "QPushButton:disabled { background-color: #eaeef2; color: #8c959f; }";
 }
 
+/// Nút "có cảnh báo cần chú ý" (vd "⚠ Route trùng (2)"): nền/viền hổ phách như bannerStyle("warn").
+inline QString warnButtonStyle()
+{
+    return "QPushButton { background-color: rgba(154, 103, 0, 0.10); color: #9a6700; border: 1px solid rgba(154, 103, 0, 0.5); border-radius: 8px; padding: 7px 14px; font-size: 12px; font-weight: bold; }"
+           "QPushButton:hover { background-color: rgba(154, 103, 0, 0.18); border-color: #9a6700; }"
+           "QPushButton:pressed { background-color: rgba(154, 103, 0, 0.26); }"
+           "QPushButton:disabled { background-color: #eaeef2; color: #8c959f; border-color: #d0d7de; }";
+}
+
 inline QString inputStyle()
 {
     return "QLineEdit, QComboBox, QSpinBox { background-color: #ffffff; color: #1f2328; border: 1px solid #d0d7de; border-radius: 8px; padding: 6px 8px; font-size: 12px; placeholder-text-color: #8c959f; }"

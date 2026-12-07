@@ -3,17 +3,16 @@
 #include <QWidget>
 
 class QTabWidget;
-class ConnectivityTab;
 class RouteConflictModel;
-class RouteConflictsTab;
 class ThirdPartyVpnTab;
 class VpnGateTab;
 class VpnTab;
 class WireGuardTab;
 
-/// Cửa sổ VPN & Location: tab "VPN hệ thống" (IKEv2/L2TP/SSTP/PPTP tích hợp sẵn Windows, nhiều máy chủ/
-/// quốc gia), tab "WireGuard" (tunnel nhập từ .conf, dùng WireGuard for Windows đã cài trên máy - xem
-/// WireGuardTab.h), và hiển thị vị trí IP hiện tại (xem VpnTab.h để biết vì sao không giả lập GPS thiết bị).
+/// Cửa sổ VPN & Location, 4 tab (từ v1.36.0; trước đó 6 tab): "Đổi IP theo quốc gia" (VPN Gate; kèm nút "Kiểm tra kết nối"),
+/// "VPN hệ thống" (IKEv2/L2TP/SSTP/PPTP tích hợp sẵn Windows, nhiều máy chủ/quốc gia), "WireGuard" (tunnel nhập từ .conf, dùng
+/// WireGuard for Windows đã cài trên máy - xem WireGuardTab.h) và "VPN đã cài sẵn" (nối trực tiếp nhiều VPN cùng lúc; kèm nút
+/// "Route trùng"), và hiển thị vị trí IP hiện tại (xem VpnTab.h để biết vì sao không giả lập GPS thiết bị).
 class VpnControlWindow : public QWidget
 {
     Q_OBJECT
@@ -40,10 +39,8 @@ private:
 
     QTabWidget* m_tabs{nullptr};
     VpnGateTab* m_vpnGateTab{nullptr};
-    ConnectivityTab* m_connectivityTab{nullptr};
     VpnTab* m_vpnTab{nullptr};
     WireGuardTab* m_wireGuardTab{nullptr};
     ThirdPartyVpnTab* m_thirdPartyTab{nullptr};
-    RouteConflictModel* m_routeModel{nullptr}; ///< route của các VPN trực tiếp đang nối - chia sẻ giữa tab "VPN đã cài sẵn" và tab "Route trùng"
-    RouteConflictsTab* m_routeTab{nullptr};
+    RouteConflictModel* m_routeModel{nullptr}; ///< route của các VPN trực tiếp đang nối - chia sẻ với cửa sổ "Route trùng" của tab "VPN đã cài sẵn"
 };

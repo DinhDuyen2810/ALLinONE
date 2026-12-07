@@ -1,4 +1,4 @@
-#include "ConnectivityTab.h"
+#include "ConnectivityPanel.h"
 
 #include "VpnUiStyle.h"
 #include "engine/ConnectivityTester.h"
@@ -15,27 +15,27 @@
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
 
-ConnectivityTab::ConnectivityTab(QWidget* parent)
+ConnectivityPanel::ConnectivityPanel(QWidget* parent)
     : QWidget(parent)
 {
     buildUi();
     m_tester = new ConnectivityTester(this);
-    connect(m_tester, &ConnectivityTester::finished, this, &ConnectivityTab::onTestFinished);
+    connect(m_tester, &ConnectivityTester::finished, this, &ConnectivityPanel::onTestFinished);
 }
 
-void ConnectivityTab::buildUi()
+void ConnectivityPanel::buildUi()
 {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(10, 10, 10, 10);
-    root->setSpacing(10);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(6);
 
+    // Chữ xám gọn (không còn là tab riêng chiếm cả cửa sổ).
     auto* hint = new QLabel(
-        "Kiểm tra có \"chạm\" được tới một máy chủ không bằng cách mở thử một kết nối TCP, kèm độ trễ - để lọc "
-        "nhanh máy chủ đã chết trước khi kết nối. Cổng 443 chạm được nghĩa là máy chủ còn sống và SSTP có thể dùng; "
-        "L2TP chạy trên UDP nên phép thử này không khẳng định chắc L2TP kết nối được.",
+        "Mở thử một kết nối TCP để biết máy chủ có còn sống không + độ trễ. Cổng 443 chạm được nghĩa là SSTP dùng được; "
+        "L2TP chạy trên UDP nên phép thử này không khẳng định chắc L2TP nối được.",
         this);
     hint->setWordWrap(true);
-    hint->setStyleSheet(VpnUi::bannerStyle("info"));
+    hint->setStyleSheet("color: #57606a; font-size: 12px;");
     root->addWidget(hint);
 
     auto* row = new QHBoxLayout();
@@ -43,7 +43,7 @@ void ConnectivityTab::buildUi()
     m_hostEdit = new QLineEdit(this);
     m_hostEdit->setStyleSheet(VpnUi::inputStyle());
     m_hostEdit->setPlaceholderText("vd: 219.100.37.1 hoặc vpn.example.com");
-    connect(m_hostEdit, &QLineEdit::returnPressed, this, &ConnectivityTab::onCheckClicked);
+    connect(m_hostEdit, &QLineEdit::returnPressed, this, &ConnectivityPanel::onCheckClicked);
     row->addWidget(m_hostEdit, 1);
 
     row->addWidget(new QLabel("Cổng:", this));
@@ -61,7 +61,7 @@ void ConnectivityTab::buildUi()
     m_checkBtn = new QPushButton("🔎 Kiểm tra", this);
     m_checkBtn->setStyleSheet(VpnUi::primaryButtonStyle());
     m_checkBtn->setCursor(Qt::PointingHandCursor);
-    connect(m_checkBtn, &QPushButton::clicked, this, &ConnectivityTab::onCheckClicked);
+    connect(m_checkBtn, &QPushButton::clicked, this, &ConnectivityPanel::onCheckClicked);
     row->addWidget(m_checkBtn);
     root->addLayout(row);
 
@@ -78,16 +78,17 @@ void ConnectivityTab::buildUi()
     m_log->verticalHeader()->setVisible(false);
     m_log->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     m_log->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    m_log->setMinimumHeight(90);
     root->addWidget(m_log, 1);
 }
 
-void ConnectivityTab::setTarget(const QString& host, quint16 port)
+void ConnectivityPanel::setTarget(const QString& host, quint16 port)
 {
     m_hostEdit->setText(host);
     m_portSpin->setValue(port);
 }
 
-void ConnectivityTab::setBusy(bool busy)
+void ConnectivityPanel::setBusy(bool busy)
 {
     m_checkBtn->setEnabled(!busy);
     m_hostEdit->setEnabled(!busy);
@@ -95,7 +96,7 @@ void ConnectivityTab::setBusy(bool busy)
     m_checkBtn->setText(busy ? "⏳ Đang kiểm tra..." : "🔎 Kiểm tra");
 }
 
-void ConnectivityTab::onCheckClicked()
+void ConnectivityPanel::onCheckClicked()
 {
     if (m_tester->isRunning())
         return;
@@ -114,7 +115,7 @@ void ConnectivityTab::onCheckClicked()
     m_tester->test(host, static_cast<quint16>(m_pendingPort), 5000);
 }
 
-void ConnectivityTab::onTestFinished(bool reachable, int elapsedMs, QString detail)
+void ConnectivityPanel::onTestFinished(bool reachable, int elapsedMs, QString detail)
 {
     setBusy(false);
     if (reachable)
@@ -131,7 +132,7 @@ void ConnectivityTab::onTestFinished(bool reachable, int elapsedMs, QString deta
     addLogRow(m_pendingHost, m_pendingPort, reachable, elapsedMs, detail);
 }
 
-void ConnectivityTab::addLogRow(const QString& host, int port, bool reachable, int ms, const QString& detail)
+void ConnectivityPanel::addLogRow(const QString& host, int port, bool reachable, int ms, const QString& detail)
 {
     m_log->insertRow(0); // mới nhất lên đầu
     auto set = [&](int col, const QString& text, const QString& color = QString()) {

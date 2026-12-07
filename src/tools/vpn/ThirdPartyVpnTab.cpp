@@ -1,5 +1,6 @@
 #include "ThirdPartyVpnTab.h"
 
+#include "RouteConflictsPanel.h"
 #include "VpnUiStyle.h"
 #include "core/AppPaths.h"
 #include "direct/CredentialStore.h"
@@ -93,12 +94,36 @@ void ThirdPartyVpnTab::setRouteModel(RouteConflictModel* model)
     m_routeModel = model;
     if (!m_routeModel)
         return;
+    if (!m_routePanel)
+    {
+        // Cửa sổ phụ "Route trùng" (không chặn, tái dùng): mở bằng nút ở hàng nút; nút đổi màu + có số khi có route trùng.
+        m_routeDialog = new QDialog(this);
+        m_routeDialog->setObjectName("routeDialog");
+        m_routeDialog->setWindowTitle(QStringLiteral("Route trùng giữa các VPN"));
+        auto* dlgLayout = new QVBoxLayout(m_routeDialog);
+        dlgLayout->setContentsMargins(14, 12, 14, 14);
+        m_routePanel = new RouteConflictsPanel(m_routeModel, m_routeDialog);
+        dlgLayout->addWidget(m_routePanel, 1);
+        m_routeDialog->resize(780, 560);
+        m_routeBtn->setVisible(true);
+        connect(m_routePanel, &RouteConflictsPanel::duplicateCountChanged, this, [this](int count) {
+            m_routeBtn->setText(count > 0 ? QStringLiteral("⚠ Route trùng (%1)").arg(count) : QStringLiteral("🔀 Route trùng"));
+            m_routeBtn->setStyleSheet(count > 0 ? VpnUi::warnButtonStyle() : VpnUi::buttonStyle());
+            emit duplicateRouteCountChanged(count);
+        });
+    }
     // Mô hình đổi ưu tiên route trùng -> chuyển metric mới xuống ĐÚNG phiên (tiến trình phụ của VPN đó đổi metric tuyến).
     connect(m_routeModel, &RouteConflictModel::metricsChanged, this, [this](const QString& id, const QList<RouteMetric>& items) {
         Active* a = m_active.value(id);
         if (a && a->session)
             a->session->setRouteMetrics(items);
     });
+}
+
+void ThirdPartyVpnTab::hideSubWindows()
+{
+    if (m_routeDialog)
+        m_routeDialog->hide();
 }
 
 bool ThirdPartyVpnTab::isDirectActive() const
@@ -297,11 +322,11 @@ void ThirdPartyVpnTab::buildUi()
 
     auto* hint = new QLabel(
         "Các kết nối VPN đã cấu hình sẵn trên máy (FortiClient, GlobalProtect, OpenVPN, Cisco) và các hồ sơ bạn TỰ THÊM ở tab "
-        "\"VPN hệ thống\" (nút \"Thêm hồ sơ\" → chế độ GlobalProtect/FortiClient). Hồ sơ FortiClient "
-        "SSL-VPN, FortiClient IPsec và GlobalProtect KẾT NỐI TRỰC TIẾP được ngay tại đây bằng tài khoản cơ quan (có thể lưu tài khoản - mã "
-        "hóa bởi Windows - để lần sau chỉ bấm Kết nối; cần bấm Yes ở hộp thoại Administrator). Có thể NỐI NHIỀU VPN CÙNG LÚC: chọn từng "
-        "hồ sơ rồi bấm Kết nối (mỗi VPN một adapter riêng); nếu hai VPN khai trùng mạng đích, xem/chọn VPN ưu tiên ở tab \"Route trùng\". "
-        "Hồ sơ khác: bấm \"Mở phần mềm\". Ứng dụng không đọc mật khẩu đã lưu của các phần mềm đó.",
+        "\"VPN hệ thống\" (nút \"Thêm hồ sơ\" → GlobalProtect/FortiClient). Hồ sơ FortiClient SSL-VPN/IPsec và GlobalProtect KẾT NỐI "
+        "TRỰC TIẾP được ngay tại đây bằng tài khoản cơ quan (có thể lưu tài khoản - mã hóa bởi Windows; cần bấm Yes ở hộp thoại "
+        "Administrator). NỐI NHIỀU VPN CÙNG LÚC: chọn từng hồ sơ rồi bấm Kết nối (mỗi VPN một adapter riêng); hai VPN khai trùng mạng "
+        "đích thì chọn VPN ưu tiên ở nút \"Route trùng\". Hồ sơ khác: bấm \"Mở phần mềm\". Ứng dụng không đọc mật khẩu đã "
+        "lưu của các phần mềm đó.",
         this);
     hint->setWordWrap(true);
     hint->setStyleSheet(VpnUi::bannerStyle("info"));
@@ -313,6 +338,22 @@ void ThirdPartyVpnTab::buildUi()
     m_refreshBtn->setCursor(Qt::PointingHandCursor);
     connect(m_refreshBtn, &QPushButton::clicked, this, &ThirdPartyVpnTab::onRefreshClicked);
     topRow->addWidget(m_refreshBtn);
+
+    // "Route trùng" (gộp từ tab cũ): cửa sổ phụ chọn VPN ưu tiên khi hai VPN khai cùng mạng đích. Ẩn tới khi có mô hình (setRouteModel).
+    m_routeBtn = new QPushButton("🔀 Route trùng", this);
+    m_routeBtn->setObjectName("routeButton");
+    m_routeBtn->setStyleSheet(VpnUi::buttonStyle());
+    m_routeBtn->setCursor(Qt::PointingHandCursor);
+    m_routeBtn->setToolTip("Khi nối nhiều VPN cùng lúc: xem các route trùng giữa các VPN và chọn VPN máy ưu tiên dùng cho từng route.");
+    m_routeBtn->setVisible(false);
+    connect(m_routeBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_routeDialog)
+            return;
+        m_routeDialog->show();
+        m_routeDialog->raise();
+        m_routeDialog->activateWindow();
+    });
+    topRow->addWidget(m_routeBtn);
     topRow->addStretch();
 
     m_directBtn = new QPushButton("🔌 Kết nối trực tiếp", this);
@@ -361,6 +402,7 @@ void ThirdPartyVpnTab::buildUi()
     root->addLayout(topRow);
 
     m_table = new QTableWidget(0, 5, this);
+    m_table->setObjectName("thirdPartyTable");
     m_table->setHorizontalHeaderLabels({"Phần mềm", "Tên hồ sơ", "Máy chủ / Portal", "Kết nối trực tiếp", "Trạng thái"});
     m_table->setStyleSheet(VpnUi::tableStyle());
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);

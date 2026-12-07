@@ -19,12 +19,14 @@
 #include "tools/security/SecurityGatewayWindow.h"
 #include "tools/vpn/AddVpnProfileDialog.h"
 #include "tools/vpn/VpnControlWindow.h"
+#include "tools/vpn/VpnGateTab.h"
 #include "tools/vpn/ThirdPartyVpnTab.h"
 #include "tools/vpn/engine/VpnRouteConflicts.h"
 #include "tools/wifi/WifiWindow.h"
 
 #include <QApplication>
 #include <QComboBox>
+#include <QDialog>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
@@ -116,6 +118,31 @@ void snap(QWidget* w, const QString& tool, const QString& dir)
             model->setPreferred(R("172.16.7.0/24"), "FortiClient|V2VPN");
             settle(300);
             std::printf("VPN: nap du lieu mau route trung (3 phien gia)\n");
+            // Cửa sổ phụ "Route trùng" (mở bằng nút của tab) - chụp riêng; không hiện lên màn hình
+            if (QDialog* dlg = third->routeDialog())
+            {
+                dlg->setAttribute(Qt::WA_DontShowOnScreen, true);
+                dlg->show();
+                settle(400);
+                const QString file = QString("%1/vpn_route_dialog.png").arg(dir);
+                dlg->grab().save(file);
+                std::printf("%s  (cua so phu Route trung)\n", qPrintable(file));
+                dlg->hide();
+            }
+        }
+    }
+    // UI_SNAPSHOT_VPN_CONNECTIVITY=1: chụp cửa sổ phụ "Kiểm tra kết nối" (mở bằng nút của tab "Đổi IP theo quốc gia") với địa chỉ MẪU - KHÔNG chạy phép thử mạng.
+    if (tool == QLatin1String("vpn") && !qEnvironmentVariableIsEmpty("UI_SNAPSHOT_VPN_CONNECTIVITY"))
+    {
+        if (auto* gate = w->findChild<VpnGateTab*>())
+        {
+            gate->connectivityDialog()->setAttribute(Qt::WA_DontShowOnScreen, true);
+            gate->showConnectivityCheck(QStringLiteral("203.0.113.9"), 443);
+            settle(400);
+            const QString file = QString("%1/vpn_connectivity_dialog.png").arg(dir);
+            gate->connectivityDialog()->grab().save(file);
+            std::printf("%s  (cua so phu Kiem tra ket noi)\n", qPrintable(file));
+            gate->connectivityDialog()->hide();
         }
     }
     const QSize def = w->size();

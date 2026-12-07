@@ -7,10 +7,12 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryDir>
@@ -20,7 +22,8 @@
 #include "core/AppPaths.h"
 
 #include "tools/vpn/AddVpnProfileDialog.h"
-#include "tools/vpn/RouteConflictsTab.h"
+#include "tools/vpn/ConnectivityPanel.h"
+#include "tools/vpn/RouteConflictsPanel.h"
 #include "tools/vpn/ThirdPartyVpnTab.h"
 #include "tools/vpn/VpnControlWindow.h"
 #include "tools/vpn/VpnGateTab.h"
@@ -91,12 +94,59 @@ int main(int argc, char** argv)
             std::printf("Dong IPv6 tab VPN he thong: %s\n", ipv6Line->text().toLocal8Bit().constData());
     }
 
+    // ---- v1.36.0: cửa sổ VPN gọn còn 4 tab (trước 6): "Kiểm tra kết nối" và "Route trùng" đã gộp vào tab chủ của chúng ----
+    {
+        auto* tabsAll = win.findChild<QTabWidget*>();
+        CHECK(tabsAll != nullptr && tabsAll->count() == 4);
+        QStringList titles;
+        for (int i = 0; tabsAll && i < tabsAll->count(); ++i)
+            titles << tabsAll->tabText(i);
+        CHECK(titles.size() == 4 && titles[0].contains("Đổi IP theo quốc gia") && titles[1].contains("VPN hệ thống") && titles[2].contains("WireGuard") &&
+              titles[3].contains("VPN đã cài sẵn"));
+        for (const QString& t : titles)
+            CHECK(!t.contains("Kiểm tra kết nối") && !t.contains("Route trùng")); // không còn tab riêng cho hai mục này
+        // Hai mục gộp thuộc tab chủ (cửa sổ phụ của tab, KHÔNG phải tab): ConnectivityPanel của tab "Đổi IP", RouteConflictsPanel của tab "VPN đã cài sẵn"
+        auto* gateTab = win.findChild<VpnGateTab*>();
+        auto* thirdTab = win.findChild<ThirdPartyVpnTab*>();
+        CHECK(gateTab && thirdTab && gateTab->findChild<ConnectivityPanel*>() != nullptr && thirdTab->routePanel() != nullptr);
+        CHECK(tabsAll && gateTab && thirdTab && tabsAll->indexOf(gateTab->findChild<ConnectivityPanel*>()) == -1 &&
+              tabsAll->indexOf(thirdTab->routePanel()) == -1);
+    }
+
     // ---- Tab "Đổi IP theo quốc gia" (VPN Gate): ô Chặn rò rỉ IPv6 bật sẵn, chưa chặn gì khi chưa kết nối ----
     {
         auto* gate = win.findChild<VpnGateTab*>();
         CHECK(gate != nullptr);
         if (gate)
         {
+            // "Kiểm tra kết nối" (gộp từ tab cũ): cửa sổ phụ mở bằng nút "Kiểm tra kết nối" của tab; ẩn mặc định; mở + điền sẵn địa chỉ.
+            QDialog* connDlg = gate->connectivityDialog();
+            auto* connPanel = gate->findChild<ConnectivityPanel*>();
+            CHECK(connDlg != nullptr && connPanel != nullptr && !connDlg->isVisible() && connPanel->parentWidget() == connDlg && connDlg->parent() == gate);
+            QPushButton* checkBtn = nullptr;
+            for (QPushButton* b : gate->findChildren<QPushButton*>())
+                if (b->text().contains("Kiểm tra kết nối") && b->parentWidget() == gate)
+                    checkBtn = b;
+            CHECK(checkBtn != nullptr && checkBtn->isEnabled()); // luôn bấm được, kể cả chưa chọn dòng máy chủ nào (để nhập địa chỉ bất kỳ)
+            if (connDlg && connPanel && checkBtn)
+            {
+                connDlg->setAttribute(Qt::WA_DontShowOnScreen, true); // test: không hiện cửa sổ phụ lên màn hình người dùng
+                auto* hostEdit = connPanel->findChild<QLineEdit*>();
+                auto* portSpin = connPanel->findChild<QSpinBox*>();
+                CHECK(hostEdit && portSpin && hostEdit->text().isEmpty() && portSpin->value() == 443);
+                checkBtn->click(); // chưa chọn dòng: chỉ mở cửa sổ, ô địa chỉ giữ nguyên (trống)
+                app.processEvents();
+                CHECK(connDlg->isVisible() && hostEdit->text().isEmpty() && portSpin->value() == 443);
+                connDlg->hide();
+                gate->showConnectivityCheck("203.0.113.9", 8443); // đường của dòng máy chủ đang chọn: điền sẵn IP + cổng
+                app.processEvents();
+                CHECK(connDlg->isVisible() && hostEdit->text() == "203.0.113.9" && portSpin->value() == 8443);
+                // Đóng cửa sổ chính phải ẩn cả cửa sổ phụ (cửa sổ phụ độc lập - không tự ẩn theo cửa sổ cha)
+                gate->hideSubWindows();
+                app.processEvents();
+                CHECK(!connDlg->isVisible());
+            }
+
             auto* guard = gate->findChild<QCheckBox*>();
             CHECK(guard != nullptr && guard->isChecked() && guard->text().contains("IPv6"));
             CHECK(guard != nullptr && guard->isEnabled()); // chưa nối VPN -> đổi được
@@ -202,7 +252,7 @@ int main(int argc, char** argv)
         CHECK(tabs && third && vpnTab2);
         if (tabs && third && vpnTab2)
         {
-            auto* table = third->findChild<QTableWidget*>();
+            auto* table = third->findChild<QTableWidget*>("thirdPartyTable");
             CHECK(table != nullptr);
             int row = -1;
             for (int r = 0; table && r < table->rowCount(); ++r)
@@ -249,13 +299,21 @@ int main(int argc, char** argv)
         app.processEvents();
         auto* tabs3 = win3.findChild<QTabWidget*>();
         auto* third = win3.findChild<ThirdPartyVpnTab*>();
-        auto* routeTab = win3.findChild<RouteConflictsTab*>();
+        auto* routeTab = third ? third->routePanel() : nullptr;
         auto* model = win3.findChild<RouteConflictModel*>();
         CHECK(tabs3 && third && routeTab && model);
         if (tabs3 && third && routeTab && model)
         {
-            const int routeIdx = tabs3->indexOf(routeTab);
-            CHECK(routeIdx >= 0 && tabs3->tabText(routeIdx).contains("Route trùng") && routeIdx > tabs3->indexOf(third));
+            // "Route trùng" là nút của tab "VPN đã cài sẵn" + cửa sổ phụ (không còn tab riêng): cửa sổ ẩn mặc định; cảnh báo hiện trên nút + tiêu đề tab chủ
+            const int routeIdx = tabs3->indexOf(third);
+            CHECK(tabs3->count() == 4 && routeIdx >= 0 && tabs3->tabText(routeIdx).contains("VPN đã cài sẵn") && !tabs3->tabText(routeIdx).startsWith("⚠"));
+            QDialog* routeDlg = third->routeDialog();
+            QPushButton* routeBtn = third->findChild<QPushButton*>("routeButton");
+            CHECK(routeDlg != nullptr && routeBtn != nullptr && routeTab->parentWidget() == routeDlg && routeDlg->parent() == third);
+            CHECK(routeBtn && !routeBtn->isHidden() && routeBtn->isEnabled() && routeBtn->text().contains("Route trùng") && !routeBtn->text().startsWith("⚠"));
+            CHECK(routeDlg && !routeDlg->isVisible());
+            if (routeDlg)
+                routeDlg->setAttribute(Qt::WA_DontShowOnScreen, true); // test: không hiện cửa sổ phụ lên màn hình người dùng
             auto* dupTable = routeTab->findChild<QTableWidget*>("routeDupTable");
             auto* uniTable = routeTab->findChild<QTableWidget*>("routeUniqueTable");
             auto* summary = routeTab->findChild<QLabel*>("routeSummaryLabel");
@@ -271,7 +329,7 @@ int main(int argc, char** argv)
                 const auto tpA = DirectProfileStore::toThirdParty(DirectVpnProfile{"Test Multi A", "multi-a.test.example", DirectProtocol::GlobalProtect});
                 const auto tpB = DirectProfileStore::toThirdParty(DirectVpnProfile{"Test Multi B", "multi-b.test.example", DirectProtocol::FortinetSsl});
                 const QString keyA = tpA.clientName + "|" + tpA.name, keyB = tpB.clientName + "|" + tpB.name;
-                auto* table = third->findChild<QTableWidget*>();
+                auto* table = third->findChild<QTableWidget*>("thirdPartyTable");
                 CHECK(table != nullptr && table->columnCount() == 5 && table->horizontalHeaderItem(4)->text() == "Trạng thái");
                 auto rowOf = [&](const QString& name) {
                     for (int r = 0; table && r < table->rowCount(); ++r)
@@ -317,7 +375,12 @@ int main(int argc, char** argv)
                 model->setRoutes(keyB, {R("172.16.6.0/24"), R("192.168.60.0/24"), R("10.5.0.0/16")});
                 app.processEvents(); // bảng dựng lại ở vòng sự kiện kế tiếp
                 CHECK(routeTab->duplicateRowCount() == 1 && routeTab->uniqueRowCount() == 3 && hint->isHidden());
-                CHECK(tabs3->tabText(routeIdx).contains("Route trùng (1)") && tabs3->tabText(routeIdx).startsWith("⚠"));
+                CHECK(tabs3->tabText(routeIdx).contains("1 route trùng") && tabs3->tabText(routeIdx).startsWith("⚠") && tabs3->tabText(routeIdx).contains("VPN đã cài sẵn"));
+                // Có route trùng: nút "Route trùng" đổi sang cảnh báo có số (cửa sổ phụ KHÔNG tự bật lên - không làm phiền người dùng), bấm nút mới mở
+                CHECK(routeBtn->text().startsWith("⚠") && routeBtn->text().contains("(1)") && routeDlg && !routeDlg->isVisible());
+                routeBtn->click();
+                app.processEvents();
+                CHECK(routeDlg->isVisible() && routeTab->isVisible());
                 CHECK(summary->text().contains("2 VPN đang kết nối") && summary->text().contains("1 route trùng") && summary->text().contains("3 route không trùng"));
                 CHECK(dupTable->columnCount() == 4 && dupTable->horizontalHeaderItem(0)->text() == "Mạng đích" &&
                       dupTable->horizontalHeaderItem(1)->text() == "Test Multi A" && dupTable->horizontalHeaderItem(2)->text() == "Test Multi B" &&
@@ -365,7 +428,12 @@ int main(int argc, char** argv)
                 third->removeFakeSessionForTest(keyA);
                 app.processEvents();
                 CHECK(third->activeSessionCount() == 1 && routeTab->duplicateRowCount() == 0 && !hint->isHidden() && hint->text().contains("Mới có một VPN"));
-                CHECK(!tabs3->tabText(routeIdx).startsWith("⚠") && tabs3->tabText(routeIdx).contains("Route trùng") && routeTab->uniqueRowCount() == 3);
+                CHECK(!tabs3->tabText(routeIdx).startsWith("⚠") && !tabs3->tabText(routeIdx).contains("route trùng") && routeTab->uniqueRowCount() == 3);
+                CHECK(routeBtn->text().startsWith("🔀") && !routeBtn->text().contains("(")); // hết trùng: nút hết cảnh báo
+                // Đóng cửa sổ chính phải ẩn cả cửa sổ phụ Route trùng (cửa sổ phụ độc lập - không tự ẩn theo cửa sổ cha)
+                third->hideSubWindows();
+                app.processEvents();
+                CHECK(!routeDlg->isVisible());
                 // Ngắt tất cả (phiên giả bị gỡ ngay)
                 third->addFakeSessionForTest(keyA, "Test Multi A", true);
                 app.processEvents();

@@ -8,11 +8,13 @@
 #include "direct/DirectVpnTypes.h"
 #include "model/ThirdPartyVpnProfile.h"
 
+class QDialog;
 class QLabel;
 class QPushButton;
 class QTableWidget;
 class DirectVpnSession;
 class RouteConflictModel;
+class RouteConflictsPanel;
 
 /// Tab "VPN đã cài sẵn": phát hiện các hồ sơ VPN đã cấu hình bởi phần mềm bên thứ ba (FortiClient,
 /// GlobalProtect, OpenVPN, Cisco Secure Client). Hồ sơ FortiClient SSL-VPN và GlobalProtect KẾT NỐI TRỰC TIẾP
@@ -24,6 +26,9 @@ class RouteConflictModel;
 /// Từ v1.35.0 NỐI ĐƯỢC NHIỀU VPN CÙNG LÚC: mỗi hồ sơ một phiên riêng (một tiến trình phụ nâng quyền + một adapter ảo tên riêng
 /// "OneForAll - <tên hồ sơ>"). Các tuyến mỗi VPN đặt lên adapter được báo vào RouteConflictModel (tab "Route trùng"); khi hai VPN
 /// khai cùng một mạng đích, metric tuyến được đẩy xuống đúng phiên theo lựa chọn ưu tiên của người dùng.
+/// Từ v1.36.0 "Route trùng" (RouteConflictsPanel, trước đó là tab riêng) mở bằng nút "Route trùng" của tab này, trong một cửa sổ phụ không
+/// chặn (tab đã kín chỗ ở cỡ cửa sổ mặc định - hiện inline sẽ ép mất bảng hồ sơ); nút đổi sang "⚠ Route trùng (N)" màu hổ phách khi có
+/// route trùng, và số route trùng báo qua duplicateRouteCountChanged() để cửa sổ gắn cảnh báo lên tiêu đề tab.
 class ThirdPartyVpnTab : public QWidget
 {
     Q_OBJECT
@@ -32,8 +37,13 @@ public:
     explicit ThirdPartyVpnTab(QWidget* parent = nullptr);
     ~ThirdPartyVpnTab() override;
 
-    /// Mô hình route trùng dùng chung với tab "Route trùng" (cửa sổ VPN tạo và truyền vào). Gọi MỘT lần ngay sau khi tạo tab.
+    /// Mô hình route trùng (cửa sổ VPN tạo và truyền vào): tab dựng cửa sổ phụ "Route trùng" từ mô hình này. Gọi MỘT lần ngay sau khi tạo tab.
     void setRouteModel(RouteConflictModel* model);
+    /// Nội dung + cửa sổ phụ "Route trùng" (nullptr nếu chưa gọi setRouteModel) - cho test/ảnh chụp.
+    RouteConflictsPanel* routePanel() const { return m_routePanel; }
+    QDialog* routeDialog() const { return m_routeDialog; }
+    /// Ẩn các cửa sổ phụ của tab (khi cửa sổ VPN đóng - cửa sổ phụ độc lập, không tự ẩn theo cửa sổ cha).
+    void hideSubWindows();
 
     /// Đang có ít nhất một phiên kết nối trực tiếp (đang nối hoặc đã nối).
     bool isDirectActive() const;
@@ -47,6 +57,10 @@ public:
     /// CHỈ test: dựng/bỏ một phiên giả (không khởi chạy tiến trình phụ) để kiểm cột trạng thái, nút và mô hình route.
     void addFakeSessionForTest(const QString& profileKey, const QString& displayName, bool connected);
     void removeFakeSessionForTest(const QString& profileKey);
+
+signals:
+    /// Số route trùng giữa các VPN đang nối thay đổi (cửa sổ dùng để gắn "⚠" + số lên tiêu đề tab "VPN đã cài sẵn").
+    void duplicateRouteCountChanged(int count);
 
 private slots:
     void onRefreshClicked();
@@ -100,6 +114,9 @@ private:
     QPushButton* m_removeCustomBtn{nullptr}; ///< xóa hồ sơ tự thêm (chỉ hiện khi dòng chọn là hồ sơ tự thêm)
     QLabel* m_statusLabel{nullptr};
     QLabel* m_directLabel{nullptr};
+    QPushButton* m_routeBtn{nullptr};   ///< "Route trùng" - ẩn tới khi có mô hình route
+    QDialog* m_routeDialog{nullptr};    ///< cửa sổ phụ không chặn chứa m_routePanel
+    RouteConflictsPanel* m_routePanel{nullptr};
 
     QList<ThirdPartyVpnProfile> m_profiles;
     QMap<QString, Active*> m_active; ///< khóa hồ sơ -> phiên (sở hữu)
