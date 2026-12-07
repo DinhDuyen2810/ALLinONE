@@ -25,6 +25,7 @@
 #include "tools/vpn/engine/ThirdPartyVpnScanner.h"
 #include "tools/vpn/engine/WireGuardController.h"
 #include "tools/vpn/engine/VpnRouteConflicts.h"
+#include "tools/vpn/engine/VpnRouteScanner.h"
 #include "tools/vpn/direct/DirectVpnTypes.h"
 #include "tools/vpn/direct/WintunAdapter.h"
 #include <QPair>
@@ -1549,6 +1550,237 @@ SERVICE_NAME: WireGuardTunnel$NL-Proton
             RouteConflictModel m7;
             m7.setStoreFile(weird.fileName());
             CHECK(m7.savedPreferenceCount() == 1); // chỉ mục hợp lệ; "10.0.0.5/8" được chuẩn hóa về 10.0.0.0/8
+        }
+    }
+
+    // ---- Route trùng xét cả VPN của phần mềm khác (v1.37.0): bộ quét bảng định tuyến + phiên "ngoài" trong mô hình ----
+    {
+        auto R = [](const char* s) {
+            IpRoute r;
+            DirectVpn::parseRoute(QString::fromLatin1(s), &r);
+            return r;
+        };
+
+        // Nhận diện card VPN theo tên/mô tả/kiểu card
+        CHECK(VpnRouteScan::vpnKind("Ethernet 3", "Fortinet SSL VPN Virtual Ethernet Adapter", 6) == "FortiClient");
+        CHECK(VpnRouteScan::vpnKind("Ethernet 2", "Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter for Windows x64", 6) == "Cisco AnyConnect");
+        CHECK(VpnRouteScan::vpnKind("wg0", "WireGuard Tunnel", 53) == "WireGuard");
+        CHECK(VpnRouteScan::vpnKind("Ethernet 5", "TAP-Windows Adapter V9", 6) == "OpenVPN");
+        CHECK(VpnRouteScan::vpnKind("Ethernet 4", "PANGP Virtual Ethernet Adapter Secure", 6) == "GlobalProtect");
+        CHECK(VpnRouteScan::vpnKind("Cty ABC", "WAN Miniport (SSTP)", 23) == "VPN Windows");         // VPN dựng sẵn của Windows = card PPP
+        CHECK(VpnRouteScan::vpnKind("Cty VPN", "WAN Miniport (IKEv2)", 23) == "VPN Windows");        // tên có "vpn" vẫn ra "VPN Windows"
+        CHECK(VpnRouteScan::vpnKind("NordVPN", "NordVPN TUN Adapter", 6) == "VPN");                  // từ khóa chung "vpn"
+        CHECK(VpnRouteScan::vpnKind("Tun1", "Some Tunnel", 131) == QString::fromUtf8("VPN (đường hầm)"));
+        // KHÔNG phải VPN: card thường, ảo hóa, PPPoE (đường ra Internet), chuyển tiếp IPv6, loopback
+        CHECK(VpnRouteScan::vpnKind("Wi-Fi", "Intel(R) Wi-Fi 6 AX201 160MHz", 71).isEmpty());
+        CHECK(VpnRouteScan::vpnKind("Ethernet", "Realtek PCIe GbE Family Controller", 6).isEmpty());
+        CHECK(VpnRouteScan::vpnKind("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", 6).isEmpty());
+        CHECK(VpnRouteScan::vpnKind("VMware Network Adapter VMnet8", "VMware Virtual Ethernet Adapter for VMnet8", 6).isEmpty());
+        CHECK(VpnRouteScan::vpnKind("Bluetooth Network Connection", "Bluetooth Device (Personal Area Network)", 6).isEmpty());
+        CHECK(VpnRouteScan::vpnKind("FPT", "WAN Miniport (PPPOE)", 23).isEmpty());
+        CHECK(VpnRouteScan::vpnKind("Teredo Tunneling Pseudo-Interface", "Teredo Tunneling Pseudo-Interface", 131).isEmpty());
+        CHECK(VpnRouteScan::vpnKind("isatap.{1234}", "Microsoft ISATAP Adapter", 131).isEmpty());
+        CHECK(VpnRouteScan::vpnKind("Loopback Pseudo-Interface 1", "Software Loopback Interface 1", 24).isEmpty());
+        // Card do chính ứng dụng tạo
+        CHECK(VpnRouteScan::isOwnAdapter("OneForAll - VPN_LAO") && VpnRouteScan::isOwnAdapter("OneForAll VPN") && VpnRouteScan::isOwnAdapter("oneforall x"));
+        CHECK(!VpnRouteScan::isOwnAdapter("WireGuard") && !VpnRouteScan::isOwnAdapter("Ethernet 3"));
+        // Route "nhiễu"
+        const QList<quint32> hosts = {0x0A080002u /*10.8.0.2*/, 0x0A0800FFu /*10.8.0.255*/};
+        CHECK(VpnRouteScan::isNoiseRoute(R("224.0.0.0/4"), {}) && VpnRouteScan::isNoiseRoute(R("255.255.255.255/32"), {}));
+        CHECK(VpnRouteScan::isNoiseRoute(R("127.0.0.0/8"), {}) && VpnRouteScan::isNoiseRoute(R("169.254.0.0/16"), {}));
+        CHECK(VpnRouteScan::isNoiseRoute(R("10.8.0.2/32"), hosts) && VpnRouteScan::isNoiseRoute(R("10.8.0.255/32"), hosts));
+        CHECK(!VpnRouteScan::isNoiseRoute(R("10.8.0.0/24"), hosts) && !VpnRouteScan::isNoiseRoute(R("0.0.0.0/0"), hosts) && !VpnRouteScan::isNoiseRoute(R("172.16.6.0/24"), hosts));
+        CHECK(!VpnRouteScan::isNoiseRoute(R("10.9.9.9/32"), hosts)); // /32 của máy chủ khác (không phải địa chỉ card) là route thật
+
+        // /32 tới địa chỉ quảng bá của mạng con on-link (Windows tự thêm, cả /31) không phải route do VPN khai
+        {
+            VpnRouteScan::AdapterInfo wgA;
+            wgA.luid = 7;
+            wgA.name = "wg1";
+            wgA.up = true;
+            wgA.interfaceMetric = 1;
+            auto rr = [&](const char* net, quint32 metric) { return VpnRouteScan::RouteRow{7, R(net), metric}; };
+            const QList<VpnRouteScan::RouteRow> rows = {
+                rr("172.16.0.0/14", 0),    rr("172.19.255.255/32", 256), // /14 + broadcast của nó
+                rr("192.168.12.4/31", 0),  rr("192.168.12.5/32", 256),   // /31 cũng có "broadcast"
+                rr("163.223.58.0/27", 0),  rr("163.223.58.31/32", 256),
+                rr("10.9.9.9/32", 0),                                    // /32 thật (host route khai trong AllowedIPs)
+                rr("192.168.12.6/32", 0),                                // /32 thật nằm cạnh /31 nhưng KHÔNG phải broadcast của nó
+            };
+            const QList<VpnRouteScan::RouteRow> kept = VpnRouteScan::declaredRoutes(wgA, rows);
+            QStringList keptNets;
+            for (const auto& k : kept)
+                keptNets << DirectVpn::routeToString(k.net);
+            CHECK(keptNets == QStringList({"172.16.0.0/14", "192.168.12.4/31", "163.223.58.0/27", "10.9.9.9/32", "192.168.12.6/32"}));
+            // Hàng của card khác không lẫn vào
+            CHECK(VpnRouteScan::declaredRoutes(VpnRouteScan::AdapterInfo{99, "x", "", 6, true, 1, {}}, rows).isEmpty());
+        }
+
+        // Dựng danh sách VPN ngoài từ card + bảng định tuyến
+        {
+            using VpnRouteScan::AdapterInfo;
+            using VpnRouteScan::RouteRow;
+            auto adapter = [](quint64 luid, const char* name, const char* desc, quint32 type, bool up, quint32 metric, QList<quint32> local = {}) {
+                AdapterInfo a;
+                a.luid = luid;
+                a.name = QString::fromUtf8(name);
+                a.description = QString::fromUtf8(desc);
+                a.ifType = type;
+                a.up = up;
+                a.interfaceMetric = metric;
+                a.localHosts = local;
+                return a;
+            };
+            auto row = [&](quint64 luid, const char* net, quint32 metric) { return RouteRow{luid, R(net), metric}; };
+            const QList<AdapterInfo> adapters = {
+                adapter(1, "Ethernet 3", "Fortinet SSL VPN Virtual Ethernet Adapter", 6, true, 1, hosts),
+                adapter(2, "wg0", "WireGuard Tunnel", 53, true, 25),
+                adapter(3, "OneForAll - X", "Wintun Userspace Tunnel", 53, true, 1), // của ứng dụng: bỏ
+                adapter(4, "Wi-Fi", "Intel(R) Wi-Fi 6 AX201", 71, true, 40),          // không phải VPN: bỏ
+                adapter(5, "Ethernet 9", "Fortinet Virtual Ethernet Adapter", 6, false, 1), // đang tắt: bỏ
+                adapter(6, "NordVPN", "NordVPN TUN Adapter", 6, true, 5),             // chỉ có route nhiễu: bỏ
+            };
+            const QList<RouteRow> rows = {
+                row(1, "10.8.0.0/24", 256), row(1, "10.8.0.2/32", 256), row(1, "10.8.0.255/32", 256), row(1, "224.0.0.0/4", 256),
+                row(1, "172.16.6.0/24", 1), row(1, "172.16.6.0/24", 5), // hai hàng cùng mạng: lấy hàng rẻ nhất
+                row(2, "172.16.6.0/24", 0), row(2, "10.200.0.0/16", 0),
+                row(3, "172.16.6.0/24", 0), row(4, "0.0.0.0/0", 0), row(5, "192.168.7.0/24", 0),
+                row(6, "224.0.0.0/4", 0), row(6, "255.255.255.255/32", 0),
+            };
+            const QList<VpnRoutes::ExternalVpn> ext = VpnRouteScan::build(adapters, rows);
+            CHECK(ext.size() == 2);
+            if (ext.size() == 2)
+            {
+                CHECK(ext[0].name == QString::fromUtf8("FortiClient – Ethernet 3") && ext[0].id == "ext:ethernet 3");
+                CHECK(ext[1].name == QString::fromUtf8("WireGuard – wg0") && ext[1].id == "ext:wg0"); // tên đã chứa "WireGuard"? "wg0" thì chưa -> có tiền tố loại
+                CHECK(ext[0].routes.size() == 2 && ext[0].routes.contains(R("10.8.0.0/24")) && ext[0].routes.contains(R("172.16.6.0/24")));
+                CHECK(ext[0].costs.value("172.16.6.0/24") == 2 && ext[0].costs.value("10.8.0.0/24") == 257); // metric tuyến + metric card
+                CHECK(ext[1].routes.size() == 2 && ext[1].costs.value("172.16.6.0/24") == 25 && ext[1].costs.value("10.200.0.0/16") == 25);
+            }
+        }
+
+        // Phiên ngoài trong mô hình
+        {
+            RouteConflictModel m;
+            QList<QPair<QString, QList<RouteMetric>>> sent;
+            int changedCount = 0;
+            QObject::connect(&m, &RouteConflictModel::metricsChanged, [&](const QString& id, const QList<RouteMetric>& items) { sent.append({id, items}); });
+            QObject::connect(&m, &RouteConflictModel::changed, [&]() { ++changedCount; });
+
+            auto wg = [&](quint32 cost) {
+                VpnRoutes::ExternalVpn e;
+                e.id = "ext:wg0";
+                e.name = "WireGuard – wg0";
+                e.routes = {R("172.16.6.0/24"), R("10.200.0.0/16")};
+                e.costs = {{"172.16.6.0/24", cost}, {"10.200.0.0/16", cost}};
+                return e;
+            };
+            m.addSession("A", "VPN A");
+            m.setRoutes("A", {R("172.16.6.0/24"), R("10.0.0.0/8")});
+            CHECK(m.conflicts().isEmpty() && m.externalCount() == 0);
+            m.setExternalVpns({wg(25)});
+            CHECK(m.externalCount() == 1 && m.isExternal("ext:wg0") && !m.isExternal("A") && m.sessions().size() == 2);
+            QList<VpnRoutes::Conflict> cf = m.conflicts();
+            CHECK(cf.size() == 1 && cf[0].net == R("172.16.6.0/24") && cf[0].hasApp && cf[0].hasExternal);
+            // A lên trước nên mặc định được ưu tiên: metric tổng 0+1=1 so với 25 của WireGuard -> A thắng; không phải đổi metric nào
+            CHECK(cf[0].preferredId == "A" && cf[0].cost.value("A") == 1 && cf[0].cost.value("ext:wg0") == 25 && cf[0].leaders == QStringList({"A"}));
+            CHECK(sent.isEmpty());
+            // Quét lại cùng kết quả: KHÔNG phát changed() (bộ quét chạy mỗi vài giây)
+            const int before = changedCount;
+            m.setExternalVpns({wg(25)});
+            CHECK(changedCount == before && sent.isEmpty());
+            // Route của VPN ngoài cũng có mặt ở bảng "không trùng" kèm ghi chú chồng lấn
+            {
+                QString note;
+                for (const VpnRoutes::SingleRoute& u : m.uniques())
+                    if (u.net == R("10.0.0.0/8"))
+                        note = u.note;
+                CHECK(note.contains("10.200.0.0/16") && note.contains("WireGuard – wg0") && note.contains("dài hơn"));
+            }
+            // Người dùng ưu tiên VPN ngoài: chỉ route của VPN do ứng dụng nối bị hạ (xuống 500); phiên ngoài KHÔNG bao giờ nhận metricsChanged
+            CHECK(m.setPreferred(R("172.16.6.0/24"), "ext:wg0"));
+            CHECK(sent.size() == 1 && sent[0].first == "A" && sent[0].second.size() == 1 && sent[0].second[0].net == R("172.16.6.0/24") &&
+                  sent[0].second[0].metric == VpnRoutes::kDemotedMetric);
+            cf = m.conflicts();
+            CHECK(cf[0].leaders == QStringList({"ext:wg0"}) && cf[0].cost.value("A") == 501);
+            // VPN ngoài có metric thật CAO (700): route của A phải bị hạ lên TRÊN 700 thì VPN ngoài mới thật sự thắng
+            sent.clear();
+            m.setExternalVpns({wg(700)});
+            CHECK(sent.size() == 1 && sent[0].first == "A" && sent[0].second[0].metric == 700);
+            CHECK(m.conflicts()[0].leaders == QStringList({"ext:wg0"}) && m.conflicts()[0].cost.value("A") == 701);
+            // Metric quá cao: trần kMaxMetric (tiến trình phụ chỉ nhận <= 9999)
+            sent.clear();
+            m.setExternalVpns({wg(50000)});
+            CHECK(sent.size() == 1 && sent[0].second[0].metric == VpnRoutes::kMaxMetric);
+            // Ưu tiên lại A khi VPN ngoài có metric tổng 1: NGANG nhau - mô hình phải báo hai người dẫn đầu, không giả vờ A thắng
+            m.setExternalVpns({wg(1)});
+            CHECK(m.setPreferred(R("172.16.6.0/24"), "A"));
+            cf = m.conflicts();
+            CHECK(cf[0].leaders.size() == 2 && cf[0].cost.value("A") == 1 && cf[0].cost.value("ext:wg0") == 1);
+            // VPN ngoài có metric THẤP hơn (0): A được chọn vẫn thua
+            m.setExternalVpns({wg(0)});
+            CHECK(m.conflicts()[0].preferredId == "A" && m.conflicts()[0].leaders == QStringList({"ext:wg0"}));
+            // Chọn VPN ngoài rồi nó biến mất: hết trùng, route của A được TRẢ metric ưu tiên (đang bị hạ thì phải về 0)
+            CHECK(m.setPreferred(R("172.16.6.0/24"), "ext:wg0"));
+            sent.clear();
+            m.setExternalVpns({});
+            CHECK(m.externalCount() == 0 && m.conflicts().isEmpty() && m.sessions().size() == 1);
+            CHECK(sent.size() == 1 && sent[0].first == "A" && sent[0].second.size() == 1 && sent[0].second[0].metric == VpnRoutes::kActiveMetric);
+            // (lựa chọn đã lưu cho ext:wg0 không còn mang route -> bỏ qua, A là người duy nhất)
+            CHECK(m.preferredFor(R("172.16.6.0/24")) == "A");
+            // Phiên ngoài không được ghi đè phiên của ứng dụng trùng mã
+            VpnRoutes::ExternalVpn clash;
+            clash.id = "A";
+            clash.name = "Giả mạo";
+            clash.routes = {R("10.99.0.0/16")};
+            m.setExternalVpns({clash});
+            CHECK(m.externalCount() == 0 && m.sessionName("A") == "VPN A");
+        }
+        // Hai VPN ngoài trùng nhau, không có VPN do ứng dụng nối: có route trùng nhưng KHÔNG có metric nào để đổi
+        {
+            RouteConflictModel m;
+            int metricSignals = 0;
+            QObject::connect(&m, &RouteConflictModel::metricsChanged, [&](const QString&, const QList<RouteMetric>&) { ++metricSignals; });
+            VpnRoutes::ExternalVpn a, b;
+            a.id = "ext:a";
+            a.name = "FortiClient – A";
+            a.routes = {R("172.16.0.0/16")};
+            a.costs = {{"172.16.0.0/16", 2}};
+            b.id = "ext:b";
+            b.name = "WireGuard – B";
+            b.routes = {R("172.16.0.0/16")};
+            b.costs = {{"172.16.0.0/16", 25}};
+            m.setExternalVpns({a, b});
+            const QList<VpnRoutes::Conflict> cf = m.conflicts();
+            CHECK(cf.size() == 1 && !cf[0].hasApp && cf[0].hasExternal && cf[0].leaders == QStringList({"ext:a"}) && metricSignals == 0);
+            // Thiếu metric của một tuyến: dùng giá trị giả định kUnknownCost
+            VpnRoutes::ExternalVpn c = b;
+            c.costs.clear();
+            m.setExternalVpns({a, c});
+            CHECK(m.conflicts()[0].cost.value("ext:b") == VpnRoutes::kUnknownCost);
+        }
+
+        // Bộ quét có thể thay bằng hàm giả (test giao diện không phụ thuộc VPN đang chạy trên máy kiểm)
+        {
+            VpnRoutes::ExternalVpn fake;
+            fake.id = "ext:fake";
+            fake.name = "Giả";
+            fake.routes = {R("10.1.2.0/24")};
+            VpnRouteScan::setProviderForTest([fake]() { return QList<VpnRoutes::ExternalVpn>{fake}; });
+            const QList<VpnRoutes::ExternalVpn> viaProvider = VpnRouteScan::scan();
+            CHECK(viaProvider.size() == 1 && viaProvider[0].id == "ext:fake");
+            VpnRouteScan::setProviderForTest({});
+        }
+        // Quét THẬT máy này (chỉ ĐỌC bảng định tuyến): không lỗi, mọi mục đúng dạng, không có card của ứng dụng
+        {
+            QString err;
+            const QList<VpnRoutes::ExternalVpn> real = VpnRouteScan::scanSystem(&err);
+            CHECK(err.isEmpty());
+            bool shapeOk = true;
+            for (const VpnRoutes::ExternalVpn& e : real)
+                shapeOk = shapeOk && e.id.startsWith("ext:") && !e.name.isEmpty() && !e.routes.isEmpty() && !e.id.startsWith("ext:oneforall");
+            CHECK(shapeOk);
+            std::printf("  (quet that: %d VPN khac tren may nay)\n", static_cast<int>(real.size()));
         }
     }
 

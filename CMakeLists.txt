@@ -452,6 +452,9 @@ add_library(vpn_core STATIC
     src/tools/vpn/engine/ThirdPartyVpnScanner.cpp
     src/tools/vpn/engine/VpnRouteConflicts.h
     src/tools/vpn/engine/VpnRouteConflicts.cpp
+    # Quét route của VPN của phần mềm khác từ bảng định tuyến thật (v1.37.0) - đưa vào mô hình "route trùng".
+    src/tools/vpn/engine/VpnRouteScanner.h
+    src/tools/vpn/engine/VpnRouteScanner.cpp
     # Kết nối TRỰC TIẾP tới FortiGate SSL-VPN / GlobalProtect (client giao thức tự viết + adapter wintun.dll,
     # tầng mạng chạy trong tiến trình phụ nâng quyền "--vpn-helper").
     src/tools/vpn/direct/DirectVpnTypes.h
@@ -493,6 +496,10 @@ target_link_libraries(qr_ui PUBLIC vpn_core)
 # ---- Kiểm thử lõi VPN: cmake --build build --target vpn_tests ----
 add_executable(vpn_tests EXCLUDE_FROM_ALL tests/vpn_tests.cpp)
 target_link_libraries(vpn_tests PRIVATE vpn_core)
+
+# Công cụ kiểm tra TAY CHỈ ĐỌC: quét bảng định tuyến THẬT, in card nào được coi là VPN + route trùng giữa các VPN ngoài (v1.37.0).
+add_executable(vpn_route_scan_real_check EXCLUDE_FROM_ALL tests/vpn_route_scan_real_check.cpp)
+target_link_libraries(vpn_route_scan_real_check PRIVATE vpn_core)
 
 # ---- Kiểm thử kết nối VPN trực tiếp (FortiGate SSL-VPN / GlobalProtect): lõi thuần + máy chủ GIẢ trên
 # 127.0.0.1 + tiến trình phụ thật (không nâng quyền) - không mạng thật, không adapter, không đổi tuyến:

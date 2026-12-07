@@ -123,10 +123,101 @@ void RouteConflictModel::removeSession(const QString& id)
     recompute();
 }
 
+bool RouteConflictModel::isExternal(const QString& id) const
+{
+    const int i = indexOf(id);
+    return i >= 0 && m_sessions[i].external;
+}
+
+int RouteConflictModel::externalCount() const
+{
+    int n = 0;
+    for (const Session& s : m_sessions)
+        if (s.external)
+            ++n;
+    return n;
+}
+
+void RouteConflictModel::setExternalVpns(const QList<VpnRoutes::ExternalVpn>& list)
+{
+    bool dirty = false;
+    // Bỏ các VPN ngoài không còn trong lần quét này (không đụng phiên của ứng dụng).
+    for (int i = static_cast<int>(m_sessions.size()) - 1; i >= 0; --i)
+    {
+        if (!m_sessions[i].external)
+            continue;
+        bool still = false;
+        for (const VpnRoutes::ExternalVpn& e : list)
+            still = still || e.id == m_sessions[i].id;
+        if (!still)
+        {
+            m_applied.remove(m_sessions[i].id);
+            m_sessions.removeAt(i);
+            dirty = true;
+        }
+    }
+    for (const VpnRoutes::ExternalVpn& e : list)
+    {
+        QList<IpRoute> routes;
+        for (const IpRoute& r : e.routes)
+            if (!routes.contains(r))
+                routes.append(r);
+        std::sort(routes.begin(), routes.end(), routeLess);
+        const int i = indexOf(e.id);
+        if (i < 0)
+        {
+            Session s;
+            s.id = e.id;
+            s.name = e.name;
+            s.routes = routes;
+            s.costs = e.costs;
+            s.order = m_nextOrder++;
+            s.reported = true;
+            s.external = true;
+            m_sessions.append(s);
+            dirty = true;
+            continue;
+        }
+        Session& s = m_sessions[i];
+        if (!s.external)
+            continue; // trùng mã với phiên của ứng dụng: không ghi đè
+        if (s.name != e.name || s.routes != routes || s.costs != e.costs)
+        {
+            s.name = e.name;
+            s.routes = routes;
+            s.costs = e.costs;
+            dirty = true;
+        }
+    }
+    if (dirty)
+        recompute();
+}
+
 QString RouteConflictModel::sessionName(const QString& id) const
 {
     const int i = indexOf(id);
     return i >= 0 ? m_sessions[i].name : QString();
+}
+
+quint32 RouteConflictModel::costOf(const Session& s, const IpRoute& net) const
+{
+    if (s.external)
+        return s.costs.value(keyOf(net), VpnRoutes::kUnknownCost);
+    const bool dup = carriers(net).size() >= 2;
+    const bool demoted = dup && preferredFor(net) != s.id;
+    return (demoted ? demotedMetricFor(net) : VpnRoutes::kActiveMetric) + VpnRoutes::kAdapterMetric;
+}
+
+quint32 RouteConflictModel::demotedMetricFor(const IpRoute& net) const
+{
+    quint32 m = VpnRoutes::kDemotedMetric;
+    const int p = indexOf(preferredFor(net));
+    if (p >= 0 && m_sessions[p].external)
+    {
+        // VPN ngoài được chọn: route của VPN do ứng dụng nối phải nằm TRÊN metric thật của nó, nếu không vẫn thắng.
+        m = std::max<quint32>(m, m_sessions[p].costs.value(keyOf(net), VpnRoutes::kUnknownCost));
+    }
+    return std::min<quint32>(m, VpnRoutes::kMaxMetric);
 }
 
 QStringList RouteConflictModel::carriers(const IpRoute& net) const
@@ -170,6 +261,18 @@ QList<VpnRoutes::Conflict> RouteConflictModel::conflicts() const
         k.preferredId = preferredFor(r);
         const QString saved = m_prefs.value(keyOf(r));
         k.userChosen = !saved.isEmpty() && c.contains(saved);
+        quint32 best = 0xFFFFFFFFu;
+        for (const QString& id : c)
+        {
+            const Session& s = m_sessions[indexOf(id)];
+            const quint32 cost = costOf(s, r);
+            k.cost.insert(id, cost);
+            best = std::min(best, cost);
+            (s.external ? k.hasExternal : k.hasApp) = true;
+        }
+        for (const QString& id : c)
+            if (k.cost.value(id) == best)
+                k.leaders << id;
         out.append(k);
     }
     return out;
@@ -255,7 +358,7 @@ QList<RouteMetric> RouteConflictModel::desiredMetrics(const QString& sessionId) 
     {
         const bool dup = carriers(r).size() >= 2;
         const bool demoted = dup && preferredFor(r) != sessionId;
-        out.append(RouteMetric{r, demoted ? VpnRoutes::kDemotedMetric : VpnRoutes::kActiveMetric});
+        out.append(RouteMetric{r, demoted ? demotedMetricFor(r) : VpnRoutes::kActiveMetric});
     }
     return out;
 }
@@ -264,7 +367,7 @@ void RouteConflictModel::recompute()
 {
     for (const Session& s : m_sessions)
     {
-        if (!s.reported)
+        if (!s.reported || s.external) // phiên ngoài chỉ đọc: không có nơi nhận metricsChanged
             continue;
         QHash<QString, quint32>& applied = m_applied[s.id];
         QList<RouteMetric> changes;

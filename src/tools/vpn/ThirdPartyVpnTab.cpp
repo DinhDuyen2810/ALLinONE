@@ -104,7 +104,7 @@ void ThirdPartyVpnTab::setRouteModel(RouteConflictModel* model)
         dlgLayout->setContentsMargins(14, 12, 14, 14);
         m_routePanel = new RouteConflictsPanel(m_routeModel, m_routeDialog);
         dlgLayout->addWidget(m_routePanel, 1);
-        m_routeDialog->resize(780, 560);
+        m_routeDialog->resize(860, 580);
         m_routeBtn->setVisible(true);
         connect(m_routePanel, &RouteConflictsPanel::duplicateCountChanged, this, [this](int count) {
             m_routeBtn->setText(count > 0 ? QStringLiteral("⚠ Route trùng (%1)").arg(count) : QStringLiteral("🔀 Route trùng"));
@@ -265,7 +265,7 @@ void ThirdPartyVpnTab::wireSession(Active* a)
         {
             const int n = m_routeModel->conflictCountFor(key);
             if (n > 0)
-                dup = QStringLiteral(" · ⚠ %1 route trùng với VPN khác - mở tab \"Route trùng\" để chọn VPN ưu tiên (mặc định: VPN nối trước)").arg(n);
+                dup = QStringLiteral(" · ⚠ %1 route trùng với VPN khác - bấm nút \"Route trùng\" để chọn VPN ưu tiên (mặc định: VPN lên trước)").arg(n);
         }
         m_directLabel->setText(QStringLiteral("✓ Đã kết nối trực tiếp \"%1\" - %2%3%4").arg(act->name, summary, saved, dup));
         reload();
@@ -325,7 +325,7 @@ void ThirdPartyVpnTab::buildUi()
         "\"VPN hệ thống\" (nút \"Thêm hồ sơ\" → GlobalProtect/FortiClient). Hồ sơ FortiClient SSL-VPN/IPsec và GlobalProtect KẾT NỐI "
         "TRỰC TIẾP được ngay tại đây bằng tài khoản cơ quan (có thể lưu tài khoản - mã hóa bởi Windows; cần bấm Yes ở hộp thoại "
         "Administrator). NỐI NHIỀU VPN CÙNG LÚC: chọn từng hồ sơ rồi bấm Kết nối (mỗi VPN một adapter riêng); hai VPN khai trùng mạng "
-        "đích thì chọn VPN ưu tiên ở nút \"Route trùng\". Hồ sơ khác: bấm \"Mở phần mềm\". Ứng dụng không đọc mật khẩu đã "
+        "đích (kể cả VPN của phần mềm khác trên máy) thì chọn VPN ưu tiên ở nút \"Route trùng\". Hồ sơ khác: bấm \"Mở phần mềm\". Ứng dụng không đọc mật khẩu đã "
         "lưu của các phần mềm đó.",
         this);
     hint->setWordWrap(true);
@@ -344,7 +344,8 @@ void ThirdPartyVpnTab::buildUi()
     m_routeBtn->setObjectName("routeButton");
     m_routeBtn->setStyleSheet(VpnUi::buttonStyle());
     m_routeBtn->setCursor(Qt::PointingHandCursor);
-    m_routeBtn->setToolTip("Khi nối nhiều VPN cùng lúc: xem các route trùng giữa các VPN và chọn VPN máy ưu tiên dùng cho từng route.");
+    m_routeBtn->setToolTip("Xem các route trùng giữa MỌI VPN đang chạy trên máy (do One for ALL nối lẫn của phần mềm khác như FortiClient, WireGuard, VPN của Windows) "
+                           "và chọn VPN máy ưu tiên dùng cho từng route.");
     m_routeBtn->setVisible(false);
     connect(m_routeBtn, &QPushButton::clicked, this, [this]() {
         if (!m_routeDialog)

@@ -31,8 +31,13 @@
 #include "tools/vpn/engine/DirectProfileStore.h"
 #include "tools/vpn/engine/VpnController.h"
 #include "tools/vpn/engine/VpnRouteConflicts.h"
+#include "tools/vpn/engine/VpnRouteScanner.h"
+
+#include <QTimer>
 
 static int g_fail = 0, g_pass = 0;
+/// "VPN của phần mềm khác" mà bộ quét giả trả về - test KHÔNG được phụ thuộc VPN thật đang chạy trên máy kiểm (FortiClient, WireGuard...).
+static QList<VpnRoutes::ExternalVpn> g_fakeExternal;
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (cond) { ++g_pass; }                                                \
@@ -46,6 +51,7 @@ int main(int argc, char** argv)
     // Log + vpn_profiles.json ghi vào thư mục tạm - KHÔNG đụng dữ liệu thật của người dùng.
     TestDataDir dataDir;
     AppPaths::setDataDirOverride(dataDir.path());
+    VpnRouteScan::setProviderForTest([]() { return g_fakeExternal; });
 
     VpnControlWindow win;
     win.setAttribute(Qt::WA_DontShowOnScreen, true);
@@ -323,8 +329,8 @@ int main(int argc, char** argv)
             if (dupTable && uniTable && summary && hint && resetBtn)
             {
                 // Chưa có VPN nào: báo rõ, không có hàng nào
-                CHECK(routeTab->duplicateRowCount() == 0 && routeTab->uniqueRowCount() == 0 && !hint->isHidden() && hint->text().contains("Chưa có VPN") &&
-                      summary->text().contains("0 VPN đang kết nối") && !resetBtn->isEnabled());
+                CHECK(routeTab->duplicateRowCount() == 0 && routeTab->uniqueRowCount() == 0 && !hint->isHidden() && hint->text().contains("Chưa phát hiện VPN") &&
+                      summary->text().contains("0 VPN đang chạy") && !resetBtn->isEnabled());
 
                 const auto tpA = DirectProfileStore::toThirdParty(DirectVpnProfile{"Test Multi A", "multi-a.test.example", DirectProtocol::GlobalProtect});
                 const auto tpB = DirectProfileStore::toThirdParty(DirectVpnProfile{"Test Multi B", "multi-b.test.example", DirectProtocol::FortinetSsl});
@@ -381,7 +387,8 @@ int main(int argc, char** argv)
                 routeBtn->click();
                 app.processEvents();
                 CHECK(routeDlg->isVisible() && routeTab->isVisible());
-                CHECK(summary->text().contains("2 VPN đang kết nối") && summary->text().contains("1 route trùng") && summary->text().contains("3 route không trùng"));
+                CHECK(summary->text().contains("2 VPN đang chạy (2 do app nối, 0 của phần mềm khác)") && summary->text().contains("1 route trùng") &&
+                      summary->text().contains("3 route không trùng"));
                 CHECK(dupTable->columnCount() == 4 && dupTable->horizontalHeaderItem(0)->text() == "Mạng đích" &&
                       dupTable->horizontalHeaderItem(1)->text() == "Test Multi A" && dupTable->horizontalHeaderItem(2)->text() == "Test Multi B" &&
                       dupTable->horizontalHeaderItem(3)->text() == "Đang dùng");
@@ -445,12 +452,138 @@ int main(int argc, char** argv)
                     stopAll2->click();
                 app.processEvents();
                 CHECK(third->activeSessionCount() == 0 && !third->isDirectActive() && routeTab->uniqueRowCount() == 0 && !hint->isHidden() &&
-                      hint->text().contains("Chưa có VPN"));
+                      hint->text().contains("Chưa phát hiện VPN"));
                 CHECK(table->item(rowOf("Test Multi A"), 4)->text().isEmpty());
             }
         }
         CHECK(DirectProfileStore::remove(DirectProtocol::GlobalProtect, "Test Multi A"));
         CHECK(DirectProfileStore::remove(DirectProtocol::FortinetSsl, "Test Multi B"));
+    }
+
+    // ---- v1.37.0: route trùng xét CẢ VPN của phần mềm khác (bộ quét bảng định tuyến được thay bằng hàm giả - không đọc VPN thật của máy) ----
+    {
+        QString addErr;
+        CHECK(DirectProfileStore::add({"Test Ext A", "ext-a.test.example", DirectProtocol::GlobalProtect}, &addErr));
+        g_fakeExternal.clear();
+        VpnControlWindow win4;
+        win4.setAttribute(Qt::WA_DontShowOnScreen, true);
+        win4.show();
+        app.processEvents();
+        auto* tabs4 = win4.findChild<QTabWidget*>();
+        auto* third = win4.findChild<ThirdPartyVpnTab*>();
+        auto* panel = third ? third->routePanel() : nullptr;
+        auto* model = win4.findChild<RouteConflictModel*>();
+        CHECK(tabs4 && third && panel && model);
+        if (tabs4 && third && panel && model)
+        {
+            QDialog* dlg = third->routeDialog();
+            if (dlg)
+                dlg->setAttribute(Qt::WA_DontShowOnScreen, true);
+            QPushButton* routeBtn = third->findChild<QPushButton*>("routeButton");
+            auto* dupTable = panel->findChild<QTableWidget*>("routeDupTable");
+            auto* uniTable = panel->findChild<QTableWidget*>("routeUniqueTable");
+            auto* summary = panel->findChild<QLabel*>("routeSummaryLabel");
+            CHECK(routeBtn && dupTable && uniTable && summary);
+            const int tabIdx = tabs4->indexOf(third);
+            auto R = [](const char* s2) {
+                IpRoute r;
+                DirectVpn::parseRoute(QString::fromLatin1(s2), &r);
+                return r;
+            };
+            auto ext = [&](const char* id, const char* name, quint32 cost, std::initializer_list<const char*> nets) {
+                VpnRoutes::ExternalVpn e;
+                e.id = id;
+                e.name = QString::fromUtf8(name);
+                for (const char* n : nets)
+                {
+                    e.routes << R(n);
+                    e.costs.insert(QString::fromLatin1(n), cost);
+                }
+                return e;
+            };
+            auto checkAt = [&](int row, int col) -> QCheckBox* {
+                QWidget* w = dupTable->cellWidget(row, col);
+                return w ? w->findChild<QCheckBox*>("routeCheck") : nullptr;
+            };
+
+            // Bộ quét chạy định kỳ (4 giây) CHỈ khi cửa sổ hiện: hiện thì chạy, ẩn thì dừng
+            QTimer* scanTimer = nullptr;
+            for (QTimer* t : win4.findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly))
+                if (t->interval() == 4000)
+                    scanTimer = t;
+            CHECK(scanTimer != nullptr && scanTimer->isActive());
+            win4.hide();
+            CHECK(scanTimer && !scanTimer->isActive());
+            win4.show();
+            app.processEvents();
+            CHECK(scanTimer && scanTimer->isActive());
+
+            CHECK(model->externalCount() == 0 && panel->duplicateRowCount() == 0);
+
+            // 1) Hai VPN của phần mềm khác khai trùng nhau (không có VPN do app nối): vẫn báo trùng, nhưng không có gì để đổi -> ô tích bị khóa
+            g_fakeExternal = {ext("ext:forti", "FortiClient – Ethernet 3", 2, {"172.16.0.0/16", "192.168.8.0/24"}),
+                              ext("ext:wg", "WireGuard – wg0", 25, {"172.16.0.0/16", "10.200.0.0/16"})};
+            win4.refreshExternalRoutes();
+            app.processEvents();
+            CHECK(model->externalCount() == 2 && model->isExternal("ext:forti"));
+            CHECK(panel->duplicateRowCount() == 1 && panel->uniqueRowCount() == 2); // 192.168.8.0/24 + 10.200.0.0/16
+            CHECK(tabs4->tabText(tabIdx).startsWith("⚠") && tabs4->tabText(tabIdx).contains("1 route trùng"));
+            CHECK(routeBtn->text().startsWith("⚠") && routeBtn->text().contains("(1)"));
+            CHECK(summary->text().contains("2 VPN đang chạy (0 do app nối, 2 của phần mềm khác)") && summary->text().contains("1 route trùng"));
+            CHECK(dupTable->columnCount() == 4 && dupTable->horizontalHeaderItem(1)->text().contains("(ngoài app)") &&
+                  dupTable->horizontalHeaderItem(2)->text().contains("(ngoài app)"));
+            CHECK(dupTable->item(0, 0)->text() == "172.16.0.0/16");
+            QCheckBox* cbF = checkAt(0, 1);
+            QCheckBox* cbW = checkAt(0, 2);
+            CHECK(cbF && cbW && !cbF->isEnabled() && !cbW->isEnabled()); // cả hai đều của phần mềm khác: One for ALL không đổi được
+            CHECK(dupTable->item(0, 3)->text().contains("FortiClient") && dupTable->item(0, 3)->text().contains("metric 2")); // người thắng THẬT theo metric
+            // Route không trùng của VPN ngoài cũng hiện ở bảng dưới, kèm "(ngoài app)"
+            bool uniqueExt = false;
+            for (int r = 0; r < uniTable->rowCount(); ++r)
+                if (uniTable->item(r, 0)->text() == "10.200.0.0/16")
+                    uniqueExt = uniTable->item(r, 1)->text().contains("WireGuard") && uniTable->item(r, 1)->text().contains("(ngoài app)");
+            CHECK(uniqueExt);
+
+            // 2) Thêm VPN do app nối khai cùng route: có cột thứ ba, ô tích của nó bật được. Mặc định ưu tiên VPN lên TRƯỚC (FortiClient)
+            //    nên route của VPN do app nối bị hạ metric ngay
+            const auto tpA = DirectProfileStore::toThirdParty(DirectVpnProfile{"Test Ext A", "ext-a.test.example", DirectProtocol::GlobalProtect});
+            const QString keyA = tpA.clientName + "|" + tpA.name;
+            third->addFakeSessionForTest(keyA, "Test Ext A", true);
+            model->setRoutes(keyA, {R("172.16.0.0/16")});
+            app.processEvents();
+            CHECK(dupTable->columnCount() == 5 && dupTable->horizontalHeaderItem(3)->text() == "Test Ext A");
+            CHECK(summary->text().contains("3 VPN đang chạy (1 do app nối, 2 của phần mềm khác)"));
+            QCheckBox* cbApp = checkAt(0, 3);
+            CHECK(cbApp && cbApp->isEnabled() && checkAt(0, 1)->isEnabled() && !cbApp->isChecked() && checkAt(0, 1)->isChecked());
+            CHECK(model->desiredMetrics(keyA).size() == 1 && model->desiredMetrics(keyA)[0].metric == VpnRoutes::kDemotedMetric);
+            // Tích VPN do app nối: nó thắng (metric tổng 1 so với 2 của FortiClient) và route của nó được trả metric ưu tiên
+            cbApp->setChecked(true);
+            app.processEvents();
+            CHECK(model->preferredFor(R("172.16.0.0/16")) == keyA && model->desiredMetrics(keyA)[0].metric == VpnRoutes::kActiveMetric);
+            CHECK(dupTable->item(0, 4)->text().contains("Test Ext A") && dupTable->item(0, 4)->text().contains("bạn chọn"));
+            // 3) VPN ngoài có metric thật THẤP hơn (0): chọn VPN của app cũng không thắng được - giao diện phải nói thẳng, không nói dối
+            g_fakeExternal[0] = ext("ext:forti", "FortiClient – Ethernet 3", 0, {"172.16.0.0/16", "192.168.8.0/24"});
+            win4.refreshExternalRoutes();
+            app.processEvents();
+            const QString line = dupTable->item(0, 4)->text();
+            CHECK(line.contains("FortiClient") && line.contains("metric 0") && line.contains("Test Ext A") && line.contains("không đổi được từ đây"));
+            // 4) VPN ngoài ngắt (biến khỏi bảng định tuyến): chỉ còn hai VPN ngoài+app không trùng; lần quét kế tiếp cập nhật cả cảnh báo
+            g_fakeExternal.clear();
+            win4.refreshExternalRoutes();
+            app.processEvents();
+            CHECK(model->externalCount() == 0 && panel->duplicateRowCount() == 0 && !tabs4->tabText(tabIdx).startsWith("⚠") && routeBtn->text().startsWith("🔀"));
+            CHECK(summary->text().contains("1 VPN đang chạy (1 do app nối, 0 của phần mềm khác)"));
+            // Quét lại cùng kết quả: mô hình KHÔNG phát changed() nên bảng không bị dựng lại (không làm mất ô tích đang bấm)
+            int changedCount = 0;
+            QObject::connect(model, &RouteConflictModel::changed, [&]() { ++changedCount; });
+            win4.refreshExternalRoutes();
+            win4.refreshExternalRoutes();
+            app.processEvents();
+            CHECK(model->externalCount() == 0 && changedCount == 0);
+            third->removeFakeSessionForTest(keyA);
+            app.processEvents();
+        }
+        CHECK(DirectProfileStore::remove(DirectProtocol::GlobalProtect, "Test Ext A"));
     }
 
     // Chỉ đọc, an toàn - liệt kê kết nối VPN Windows THẬT trên máy build (có thể rỗng nếu chưa khai

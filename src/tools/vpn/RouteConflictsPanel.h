@@ -18,6 +18,9 @@ class RouteConflictModel;
  * (kèm ghi chú chồng lấn: route dài hơn thắng). Mặc định ưu tiên VPN nối trước; lựa chọn được nhớ cho lần sau.
  * Chỉ HIỂN THỊ + chọn: việc đổi metric thật do tab "VPN đã cài sẵn" chuyển xuống tiến trình phụ của từng VPN (xem RouteConflictModel).
  * Số route trùng báo qua duplicateCountChanged() để tab chủ gắn cảnh báo lên nút/tiêu đề tab.
+ * Từ v1.37.0 các "VPN" gồm CẢ VPN của phần mềm khác trên máy (FortiClient, WireGuard, VPN của Windows... - VpnRouteScanner đọc bảng định tuyến
+ * thật): cột của chúng có nhãn "(ngoài app)", ô tích bị khóa khi route chỉ có VPN ngoài (One for ALL không đổi được), và cột "Đang dùng" nêu
+ * VPN thắng THẬT theo metric (khác lựa chọn nếu VPN ngoài có metric thấp hơn).
  */
 class RouteConflictsPanel : public QWidget
 {

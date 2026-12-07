@@ -22,6 +22,7 @@
 #include "tools/vpn/VpnGateTab.h"
 #include "tools/vpn/ThirdPartyVpnTab.h"
 #include "tools/vpn/engine/VpnRouteConflicts.h"
+#include "tools/vpn/engine/VpnRouteScanner.h"
 #include "tools/wifi/WifiWindow.h"
 
 #include <QApplication>
@@ -195,6 +196,32 @@ int main(int argc, char** argv)
     const QString realCache = QDir::fromNativeSeparators(qEnvironmentVariable("LOCALAPPDATA")) + "/OneForAll/profiles/vpngate_servers.json";
     TestDataDir dataDir;
     AppPaths::setDataDirOverride(dataDir.path());
+    // Cửa sổ VPN quét bảng định tuyến thật tìm VPN của phần mềm khác: ảnh chụp KHÔNG được lộ card VPN thật của máy này và phải lặp lại được
+    // -> thay bằng danh sách MẪU (có khi UI_SNAPSHOT_VPN_ROUTES=1: một FortiClient + một WireGuard giả trùng route với 3 phiên giả).
+    {
+        const bool sample = !qEnvironmentVariableIsEmpty("UI_SNAPSHOT_VPN_ROUTES");
+        VpnRouteScan::setProviderForTest([sample]() {
+            QList<VpnRoutes::ExternalVpn> list;
+            if (!sample)
+                return list;
+            auto make = [](const char* id, const char* name, quint32 cost, std::initializer_list<const char*> nets) {
+                VpnRoutes::ExternalVpn e;
+                e.id = QString::fromLatin1(id);
+                e.name = QString::fromUtf8(name);
+                for (const char* n : nets)
+                {
+                    IpRoute r;
+                    DirectVpn::parseRoute(QString::fromLatin1(n), &r);
+                    e.routes << r;
+                    e.costs.insert(QString::fromLatin1(n), cost);
+                }
+                return e;
+            };
+            list << make("ext:ethernet 3", "FortiClient – Ethernet 3", 2, {"172.16.6.0/24", "192.168.8.0/24", "172.16.150.2/32"});
+            list << make("ext:v2vpn0", "WireGuard – v2vpn0", 1, {"172.16.0.0/14", "172.16.6.0/24", "10.0.1.0/24"});
+            return list;
+        });
+    }
     if (QFile::exists(realCache))
         QFile::copy(realCache, AppPaths::profileFile("vpngate_servers.json"));
 

@@ -3,6 +3,7 @@
 #include <QWidget>
 
 class QTabWidget;
+class QTimer;
 class RouteConflictModel;
 class ThirdPartyVpnTab;
 class VpnGateTab;
@@ -27,7 +28,13 @@ public:
     /// hỏi xác nhận giữa một luồng thoát không thể hủy là vô nghĩa, chỉ cần dừng êm tiến trình ngoài.
     void forceStopNow();
 
+    /// Quét bảng định tuyến thật của Windows tìm route của các VPN KHÁC (FortiClient, WireGuard, VPN của Windows...) rồi đưa vào mô hình
+    /// "route trùng" (VpnRouteScanner). Tự chạy mỗi vài giây khi cửa sổ đang hiện; công khai để test/nút gọi ngay.
+    void refreshExternalRoutes();
+
 protected:
+    void showEvent(QShowEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
     /// Chặn đóng cửa sổ (hỏi xác nhận) nếu đang kết nối/ngắt kết nối VPN - tránh hủy QThread đang thực
     /// sự chạy (hành vi KHÔNG XÁC ĐỊNH theo tài liệu Qt), vì bắt tay VPN có thể mất tới 45 giây. Tab
     /// WireGuard chỉ có thao tác NGẮN (wireguard.exe/sc.exe, timeout 15s, không hủy giữa chừng được) nên
@@ -42,5 +49,7 @@ private:
     VpnTab* m_vpnTab{nullptr};
     WireGuardTab* m_wireGuardTab{nullptr};
     ThirdPartyVpnTab* m_thirdPartyTab{nullptr};
-    RouteConflictModel* m_routeModel{nullptr}; ///< route của các VPN trực tiếp đang nối - chia sẻ với cửa sổ "Route trùng" của tab "VPN đã cài sẵn"
+    RouteConflictModel* m_routeModel{nullptr}; ///< route của các VPN trực tiếp đang nối + của VPN phần mềm khác - chia sẻ với cửa sổ "Route trùng" của tab "VPN đã cài sẵn"
+    QTimer* m_routeScanTimer{nullptr};         ///< quét route VPN ngoài định kỳ (chỉ chạy khi cửa sổ hiện)
+    bool m_scanErrorLogged{false};
 };

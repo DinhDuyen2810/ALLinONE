@@ -8,11 +8,13 @@
 #include "core/IconHelper.h"
 #include "core/Logger.h"
 #include "engine/VpnRouteConflicts.h"
+#include "engine/VpnRouteScanner.h"
 #include "ui/widgets/ComboBoxStyle.h"
 
 #include <QCloseEvent>
 #include <QMessageBox>
 #include <QTabWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 VpnControlWindow::VpnControlWindow(QWidget* parent)
@@ -40,6 +42,39 @@ VpnControlWindow::VpnControlWindow(QWidget* parent)
 }
 
 VpnControlWindow::~VpnControlWindow() = default;
+
+void VpnControlWindow::refreshExternalRoutes()
+{
+    if (!m_routeModel)
+        return;
+    QString error;
+    const QList<VpnRoutes::ExternalVpn> found = VpnRouteScan::scan(&error);
+    if (!error.isEmpty())
+    {
+        // Lỗi đọc: giữ nguyên kết quả lần trước (đừng xóa sạch rồi dựng lại bảng), chỉ ghi nhật ký MỘT lần.
+        if (!m_scanErrorLogged)
+            Logger::instance().warning("Vpn", "Quét route VPN khác thất bại: " + error);
+        m_scanErrorLogged = true;
+        return;
+    }
+    m_scanErrorLogged = false;
+    m_routeModel->setExternalVpns(found);
+}
+
+void VpnControlWindow::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    refreshExternalRoutes();
+    if (m_routeScanTimer)
+        m_routeScanTimer->start();
+}
+
+void VpnControlWindow::hideEvent(QHideEvent* event)
+{
+    QWidget::hideEvent(event);
+    if (m_routeScanTimer)
+        m_routeScanTimer->stop();
+}
 
 void VpnControlWindow::forceStopNow()
 {
@@ -111,6 +146,10 @@ void VpnControlWindow::buildUi()
     m_routeModel = new RouteConflictModel(this);
     m_routeModel->setStoreFile(AppPaths::profileFile(QStringLiteral("vpn_route_prefs.json")));
     m_thirdPartyTab->setRouteModel(m_routeModel);
+    // Route của VPN phần mềm khác (đọc từ bảng định tuyến thật) cũng đưa vào mô hình - quét lại mỗi 4 giây khi cửa sổ hiện.
+    m_routeScanTimer = new QTimer(this);
+    m_routeScanTimer->setInterval(4000);
+    connect(m_routeScanTimer, &QTimer::timeout, this, &VpnControlWindow::refreshExternalRoutes);
     // 4 tab (từ v1.36.0; trước đó 6 - "Kiểm tra kết nối" và "Route trùng" ít chức năng nên được gộp vào tab chủ của chúng, mở bằng nút + cửa sổ phụ):
     // "Đổi IP theo quốc gia" (máy chủ công cộng VPN Gate, chọn quốc gia rồi kết nối; nút "Kiểm tra kết nối" để lọc máy chủ còn sống),
     // hai tab cho máy chủ người dùng tự khai báo/nhập cấu hình, và "VPN đã cài sẵn" (nút "Route trùng").
