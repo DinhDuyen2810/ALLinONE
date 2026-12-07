@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -117,6 +118,18 @@ bool DirectVpnSession::launchHelper(QString* error)
     m_token = randomHex(16);
     m_verified = false;
 
+    if (m_testLauncher)
+    {
+        if (!m_testLauncher(m_server->fullServerName(), QString::fromLatin1(m_token), error))
+        {
+            m_server->close();
+            return false;
+        }
+        m_active = true;
+        m_launchTimeout->start(30000);
+        return true;
+    }
+
     const std::wstring exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString();
     const std::wstring params =
         (QStringLiteral("--vpn-helper ") + m_server->fullServerName() + ' ' + QString::fromLatin1(m_token)).toStdWString();
@@ -193,6 +206,7 @@ void DirectVpnSession::sendJob()
                     {"user", m_req.username},
                     {"pass", m_req.password},
                     {"psk", m_req.psk},
+                    {"adapter", m_req.adapterName},
                     {"pins", pins}};
     QByteArray bytes = QJsonDocument(job).toJson(QJsonDocument::Compact);
     send(bytes);
@@ -251,6 +265,18 @@ void DirectVpnSession::onReadyRead()
             Logger::instance().info("VPN trực tiếp", QStringLiteral("Chứng chỉ %1 chưa được tin cậy (SHA-256 %2) - hỏi người dùng")
                                                          .arg(m_cert.host, m_cert.sha256));
         }
+        else if (t == QLatin1String("routes"))
+        {
+            QList<IpRoute> routes;
+            for (const QJsonValue& v : m.value("routes").toArray())
+            {
+                IpRoute r;
+                if (DirectVpn::parseRoute(v.toString(), &r))
+                    routes.append(r);
+            }
+            Logger::instance().info("VPN trực tiếp", QStringLiteral("VPN mang %1 tuyến").arg(routes.size()));
+            emit routesReported(routes);
+        }
         else if (t == QLatin1String("up"))
         {
             m_connected = true;
@@ -299,6 +325,24 @@ void DirectVpnSession::disconnectVpn()
         send(QByteArrayLiteral("{\"t\":\"quit\"}"));
     else
         finish(false, QStringLiteral("Đã hủy."));
+}
+
+void DirectVpnSession::requestQuit()
+{
+    if (m_sock)
+        send(QByteArrayLiteral("{\"t\":\"quit\"}"));
+}
+
+void DirectVpnSession::setRouteMetrics(const QList<RouteMetric>& items)
+{
+    // Chỉ cần kênh điều khiển với tiến trình phụ đã xác thực - KHÔNG chờ "up": tuyến được báo (routes) ngay TRƯỚC "up" và mô hình hạ metric tuyến trùng
+    // ngay lúc nhận "routes"; chặn theo "up" thì lệnh đó bị rơi mất (lỗi này phát hiện khi rà luồng nối; có test với tiến trình phụ giả khóa lại).
+    if (items.isEmpty() || !m_sock || !m_verified)
+        return;
+    QJsonArray arr;
+    for (const RouteMetric& m : items)
+        arr.append(QJsonObject{{"net", DirectVpn::routeToString(m.net)}, {"metric", static_cast<int>(m.metric)}});
+    send(QJsonDocument(QJsonObject{{"t", "metrics"}, {"items", arr}}).toJson(QJsonDocument::Compact));
 }
 
 void DirectVpnSession::shutdown(int waitMs)

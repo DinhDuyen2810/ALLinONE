@@ -64,6 +64,12 @@ public:
     /// Ghi nhớ đường đi hiện tại tới máy chủ VPN (giao diện + next hop) - gọi TRƯỚC khi thêm tuyến mặc định.
     bool captureUnderlay(quint32 serverIp, QString* error);
     bool apply(quint64 adapterLuid, const TunnelConfig& cfg, quint32 serverIp, int mtu, QString* error);
+    /// Các tuyến mà apply() sẽ đặt LÊN ADAPTER VPN (không gồm tuyến /32 tới máy chủ qua đường gốc): toàn phần = 0.0.0.0/1 + 128.0.0.0/1; chia tuyến =
+    /// các mạng khai báo + /32 của máy chủ DNS nội bộ không nằm trong đó. Hàm thuần - dùng để báo cho ứng dụng biết VPN này mang tuyến nào.
+    static QList<IpRoute> plannedRoutes(const TunnelConfig& cfg);
+    /// Đổi metric của MỘT tuyến do chính cấu hình này đã thêm trên adapter (SetIpForwardEntry2). Metric nhỏ = ưu tiên hơn khi nhiều VPN cùng khai một
+    /// mạng đích. Từ chối tuyến không do ta thêm.
+    bool setRouteMetric(quint64 luid, const IpRoute& dest, quint32 metric, QString* error);
     /// Gỡ mọi tuyến đã thêm (adapter bị xóa sẽ tự mất IP/tuyến gắn trên nó).
     void revert();
 
@@ -75,6 +81,7 @@ private:
         quint64 luid;
         IpRoute dest;
         quint32 nextHop;
+        quint32 metric;
     };
     QList<AddedRoute> m_added;
     quint64 m_underlayLuid{0};

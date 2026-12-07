@@ -153,4 +153,41 @@ bool splitHostPort(const QString& server, int defaultPort, QString* host, int* p
     return true;
 }
 
+QString defaultAdapterName()
+{
+    return QStringLiteral("OneForAll VPN");
+}
+
+QString sanitizeAdapterName(const QString& name)
+{
+    QString out;
+    for (const QChar c : name.trimmed())
+    {
+        if (c.isLetterOrNumber() || c == QLatin1Char(' ') || c == QLatin1Char('-') || c == QLatin1Char('_') || c == QLatin1Char('.') ||
+            c == QLatin1Char('(') || c == QLatin1Char(')'))
+            out += c;
+        else
+            out += QLatin1Char('_');
+    }
+    out = out.trimmed();
+    if (out.size() > 60)
+        out = out.left(60).trimmed();
+    return out.isEmpty() ? defaultAdapterName() : out;
+}
+
+QString adapterNameForProfile(const QString& profileName)
+{
+    if (profileName.trimmed().isEmpty())
+        return defaultAdapterName();
+    return sanitizeAdapterName(QStringLiteral("OneForAll - ") + profileName);
+}
+
+QUuid adapterGuidForName(const QString& name)
+{
+    static const QUuid kLegacy(0x6f4a1e52, 0x3c1d, 0x4b9a, 0x9e, 0x51, 0x0a, 0x11, 0xf0, 0x7a, 0x55, 0x01);
+    if (name == defaultAdapterName())
+        return kLegacy;
+    return QUuid::createUuidV5(kLegacy, name.toLower());
+}
+
 } // namespace DirectVpn

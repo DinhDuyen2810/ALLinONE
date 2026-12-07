@@ -101,7 +101,7 @@ Gateway (dán qua tiến trình phụ `--console-paste`, kiểm lệnh KHÔNG b�
 `OneForAll.exe` trước vì có một ca dùng nó làm tiến trình phụ); `command_launcher_tests --visible` là kiểm tra TAY đúng đường của app
 (cửa sổ PowerShell thật hiện lên). `ike_crypto_check`/`ike_session_check` kiểm client IKEv1 của FortiGate IPsec (crypto theo vector chuẩn +
 bắt tay trọn vẹn offline với responder giả). Hai target
-`vpn_gate_sstp_real_check` (nối VPN thật), `vpn_wintun_real_check` (tạo adapter thật, cần Admin),
+`vpn_gate_sstp_real_check` (nối VPN thật), `vpn_wintun_real_check` (tạo adapter thật, cần Admin), `vpn_multi_route_real_check <tệp-kết-quả>` (cần Admin, tạo HAI adapter thật dải 198.18/15-198.19/16 rồi kiểm nhiều VPN cùng lúc + đổi metric tuyến trùng bằng `GetBestRoute2`; tự dọn; chạy lại khi sửa `NetConfigurator`/`WintunAdapter`/`RouteConflictModel`),
 `vpn_direct_real_probe` (gọi máy chủ VPN thật, không đăng nhập), `ike_real_probe` (gửi IKEv1 msg1 tới gateway
 FortiGate IPsec thật để xem nhóm DH/thuật toán gateway chấp nhận, không đăng nhập) và `ike_real_connect <ip> <user>
 <pass> <psk> [pfs]` (chạy ĐÚNG lớp IkeSession với tài khoản thật để kiểm bắt tay IKEv1 đầu-cuối + thử ESP, không tạo
@@ -129,4 +129,5 @@ thoại lỗi lên màn hình người dùng và treo).
   trình hệ thống gọi bằng đường dẫn tuyệt đối (`AppPaths::systemExecutable`).
 - Cờ hủy dùng chung giữa hai luồng là `std::atomic_bool` và phải được đặt lại mỗi lần bắt đầu thao tác mới.
 - Giao diện chung: `AppTheme::apply(app)` (`src/ui/AppTheme.*`, gọi ở `main`) đặt kiểu Fusion + bảng màu sáng + stylesheet toàn ứng dụng + con trỏ tay cho mọi thứ bấm được. Widget mới KHÔNG cần tự viết hover/pressed/focus cho nút, tab, ô tích, bảng, thanh cuộn - đã có; nút nhấn mạnh dùng `setProperty("variant","primary"|"danger")`. Stylesheet riêng của widget (các `*UiStyle.h`) vẫn thắng ở thuộc tính trùng. Combo và ô số luôn ẩn mũi tên (yêu cầu người dùng). Đừng viết luật `QFrame {...}` trần trong stylesheet của một khung chứa nhãn (khớp cả `QLabel` con) - dùng `#tenDoiTuong`. Sửa giao diện: chạy `ui_theme_tests`, và `ui_snapshot` để xem ảnh.
+- VPN trực tiếp nhiều phiên cùng lúc (từ v1.35.0): mỗi hồ sơ một `DirectVpnSession` + tiến trình phụ + adapter wintun TÊN RIÊNG (`DirectVpn::adapterNameForProfile`); tuyến mỗi VPN báo qua `TunnelEngine::routesReady` vào `RouteConflictModel` (tab "Route trùng"), metric đổi bằng `NetConfigurator::setRouteMetric` - lệnh đổi metric KHÔNG được chặn theo "up" (tuyến báo TRƯỚC up). Test phiên dùng `DirectVpnSession::setHelperLauncherForTest` (tiến trình phụ giả, không UAC).
 - IKE/ESP của FortiGate IPsec (`TunnelEngine`): KHÔNG bind cổng UDP cục bộ 4500 - Windows chặn ESP-in-UDP đến cổng đó nên app mất mọi gói trả về (đã gây lỗi "kết nối được nhưng không truy cập được" v1.19.39-42). Dùng một socket cổng tạm cho cả IKE lẫn ESP. Khi một giao thức "im lặng", bắt gói tầng NIC bằng Npcap (`AdminOnly=0`, không cần Admin) để xem gói có VÀO máy không.

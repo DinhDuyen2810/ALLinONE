@@ -7,6 +7,7 @@
 
 #include "core/AppPaths.h"
 #include "tools/vpn/direct/CredentialStore.h"
+#include "tools/vpn/direct/DirectVpnSession.h"
 #include "tools/vpn/direct/DirectVpnTypes.h"
 #include "tools/vpn/direct/FortinetProtocol.h"
 #include "tools/vpn/direct/GlobalProtectProtocol.h"
@@ -19,6 +20,7 @@
 #include <QEventLoop>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -887,7 +889,12 @@ int main(int argc, char** argv)
         bool ended = false, endedConnected = false;
         QList<QByteArray> toAdapter;
         QObject::connect(&engine, &TunnelEngine::otpRequired, [&](const QString& p, bool) { otpPrompt = p; engine.provideOtp("123456"); });
-        QObject::connect(&engine, &TunnelEngine::connected, [&](const QString& s) { summary = s; });
+        QStringList order;
+        QList<IpRoute> reportedRoutes;
+        QStringList engineLog;
+        QObject::connect(&engine, &TunnelEngine::connected, [&](const QString& s) { summary = s; order << "connected"; });
+        QObject::connect(&engine, &TunnelEngine::routesReady, [&](const QList<IpRoute>& r) { reportedRoutes = r; order << "routes"; });
+        QObject::connect(&engine, &TunnelEngine::logMessage, [&](const QString& m) { engineLog << m; });
         QObject::connect(&engine, &TunnelEngine::packetToAdapterForTest, [&](const QByteArray& ip) { toAdapter << ip; });
         QObject::connect(&engine, &TunnelEngine::finished, [&](bool up, const QString& m) { ended = true; endedConnected = up; endMsg = m; });
 
@@ -896,11 +903,23 @@ int main(int argc, char** argv)
         job.server = "127.0.0.1:" + QString::number(srv.port());
         job.username = "alice";
         job.password = "s&cret";
+        job.adapterName = DirectVpn::adapterNameForProfile("Forti gia"); // nhiều VPN cùng lúc: mỗi hồ sơ một adapter (test không tạo adapter thật)
         job.plainForTest = true;
         job.noAdapterForTest = true;
         engine.start(job);
         CHECK(waitUntil([&]() { return engine.isUp() || ended; }, 15000));
         CHECK(engine.isUp() && otpPrompt == "Nhap ma OTP" && loginCalls == 2 && configCookieOk);
+        // Tuyến VPN này mang (split-tunnel 10.10.0.0/16) được báo TRƯỚC khi báo "đã kết nối" - để tab Route trùng biết ngay
+        CHECK(order == QStringList({"routes", "connected"}));
+        // Tuyến chia 10.10.0.0/16 + /32 của máy chủ DNS nội bộ 10.0.0.53 (riêng tư, không nằm trong tuyến chia) - đúng hai tuyến apply() sẽ đặt lên adapter
+        CHECK(reportedRoutes.size() == 2 && reportedRoutes.contains(IpRoute{0x0A0A0000, 16}) && reportedRoutes.contains(IpRoute{0x0A000035, 32}));
+        // Đổi ưu tiên tuyến khi KHÔNG có adapter thật (chế độ test): bỏ qua an toàn, ghi nhật ký, không treo/sập
+        engine.setRouteMetrics({RouteMetric{IpRoute{0x0A0A0000, 16}, 500}});
+        engine.setRouteMetrics({});
+        bool skippedLogged = false;
+        for (const QString& l : engineLog)
+            skippedLogged = skippedLogged || l.contains(QString::fromUtf8("Bỏ qua đổi ưu tiên tuyến"));
+        CHECK(skippedLogged && engine.isUp());
         CHECK(ppp.lcpAcked && ppp.ipcpAcked);
         CHECK(summary.contains("10.212.134.200") && summary.contains("1 mạng nội bộ"));
         std::printf("Forti gia -> connected: %s\n", qPrintable(summary));
@@ -1165,6 +1184,88 @@ int main(int argc, char** argv)
         CHECK(waitUntil([&]() { return ended; }, 10000) && msg.contains(QString::fromUtf8("Sai tên đăng nhập")));
     }
 
+    // ================= DirectVpnSession <-> tiến trình phụ GIẢ (không UAC): tên adapter riêng, báo tuyến, đổi metric, thoát =================
+    {
+        DirectVpnSession session;
+        QLocalSocket fake; // đóng vai tiến trình phụ nâng quyền
+        QByteArray fbuf;
+        QList<QJsonObject> got;
+        QList<IpRoute> reported;
+        bool connectedSignal = false, endedSignal = false, endedWasUp = false;
+        auto fakeSend = [&](const QJsonObject& o) {
+            fake.write(QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n');
+            fake.flush();
+        };
+        auto countType = [&](const QString& t) {
+            int n = 0;
+            for (const QJsonObject& m : got)
+                n += m.value("t").toString() == t ? 1 : 0;
+            return n;
+        };
+        auto lastOfType = [&](const QString& t) {
+            for (int i = static_cast<int>(got.size()) - 1; i >= 0; --i)
+                if (got[i].value("t").toString() == t)
+                    return got[i];
+            return QJsonObject();
+        };
+        session.setHelperLauncherForTest([&](const QString& pipe, const QString& token, QString*) {
+            QObject::connect(&fake, &QLocalSocket::readyRead, [&]() {
+                fbuf += fake.readAll();
+                int nl;
+                while ((nl = fbuf.indexOf('\n')) >= 0)
+                {
+                    got << QJsonDocument::fromJson(fbuf.left(nl)).object();
+                    fbuf.remove(0, nl + 1);
+                }
+            });
+            QObject::connect(&fake, &QLocalSocket::connected, [&fakeSend, token]() { fakeSend({{"t", "hello"}, {"token", token}, {"elevated", true}}); });
+            fake.connectToServer(pipe);
+            return true;
+        });
+        QObject::connect(&session, &DirectVpnSession::routesReported, [&](const QList<IpRoute>& r) {
+            reported = r;
+            // Giống tab "VPN đã cài sẵn": mô hình hạ metric tuyến trùng NGAY khi nhận "routes" - TRƯỚC khi "up" tới. Lệnh này không được rơi mất.
+            if (!r.isEmpty())
+                session.setRouteMetrics({RouteMetric{r.first(), 500}});
+        });
+        QObject::connect(&session, &DirectVpnSession::connected, [&](const QString&) { connectedSignal = true; });
+        QObject::connect(&session, &DirectVpnSession::ended, [&](bool up, const QString&) { endedSignal = true; endedWasUp = up; });
+
+        DirectVpnSession::Request req;
+        req.protocol = DirectProtocol::FortinetSsl;
+        req.server = "vpn.test.example:443";
+        req.username = "alice";
+        req.password = "s3cret";
+        req.adapterName = DirectVpn::adapterNameForProfile("VPN Test A");
+        session.connectTo(req);
+        CHECK(waitUntil([&]() { return countType("job") == 1; }, 10000));
+        const QJsonObject job = lastOfType("job");
+        CHECK(job.value("adapter").toString() == "OneForAll - VPN Test A" && job.value("server").toString() == "vpn.test.example:443" && job.value("user").toString() == "alice");
+        // Trước khi tiến trình phụ báo gì, setRouteMetrics KHÔNG gửi đi (kênh chưa xác thực xong trong lúc này đã xong, nhưng danh sách rỗng thì luôn bỏ qua)
+        session.setRouteMetrics({});
+        CHECK(countType("metrics") == 0);
+
+        // Tiến trình phụ báo tuyến rồi "up" (một mục tuyến sai định dạng bị bỏ)
+        fakeSend({{"t", "routes"}, {"routes", QJsonArray{"10.0.0.0/8", "172.16.6.0/24", "khong-hop-le", "10.1.2.3/40"}}});
+        fakeSend({{"t", "up"}, {"summary", "IP 10.9.9.2"}});
+        CHECK(waitUntil([&]() { return connectedSignal && countType("metrics") >= 1; }, 10000));
+        CHECK(reported.size() == 2 && reported.contains(IpRoute{0x0A000000, 8}) && reported.contains(IpRoute{0xAC100600, 24}));
+        const QJsonObject metrics = lastOfType("metrics");
+        const QJsonArray items = metrics.value("items").toArray();
+        CHECK(countType("metrics") == 1 && items.size() == 1 && items[0].toObject().value("net").toString() == "10.0.0.0/8" && items[0].toObject().value("metric").toInt() == 500);
+        // Sau khi đã nối: lệnh đổi metric đi thẳng xuống tiến trình phụ
+        session.setRouteMetrics({RouteMetric{IpRoute{0xAC100600, 24}, 0}, RouteMetric{IpRoute{0x0A000000, 8}, 500}});
+        CHECK(waitUntil([&]() { return countType("metrics") == 2; }, 10000));
+        CHECK(lastOfType("metrics").value("items").toArray().size() == 2);
+        // Thoát: requestQuit chỉ GỬI lệnh (không chờ)
+        session.requestQuit();
+        CHECK(waitUntil([&]() { return countType("quit") == 1; }, 10000));
+        fakeSend({{"t", "end"}, {"connected", true}, {"message", "Đã ngắt"}});
+        CHECK(waitUntil([&]() { return endedSignal; }, 10000) && endedWasUp);
+        session.shutdown(1000);
+        fake.abort();
+    }
+
     // ================= Tiến trình phụ THẬT (OneForAll.exe --vpn-helper): kênh điều khiển + tự thoát =================
     {
         const QString exe = QCoreApplication::applicationDirPath() + "/OneForAll.exe";
@@ -1199,7 +1300,9 @@ int main(int argc, char** argv)
                 CHECK(waitUntil([&]() { return !msgs.isEmpty(); }, 10000));
                 CHECK(!msgs.isEmpty() && msgs.first().value("t").toString() == "hello" && msgs.first().value("token").toString() == "tok123");
                 // Việc tới cổng đóng (TLS thật) -> tiến trình phụ phải báo "end" với lỗi, không treo, không tạo adapter.
-                s->write(QJsonDocument(QJsonObject{{"t", "job"}, {"protocol", 1}, {"server", "127.0.0.1:1"}, {"user", "a"}, {"pass", "b"}})
+                // Tên adapter chứa ký tự cấm (đường dẫn) vẫn được tiến trình phụ làm sạch, không sập.
+                s->write(QJsonDocument(QJsonObject{{"t", "job"}, {"protocol", 1}, {"server", "127.0.0.1:1"}, {"user", "a"}, {"pass", "b"},
+                                                   {"adapter", "..\\evil/adapter:name"}})
                              .toJson(QJsonDocument::Compact) + '\n');
                 auto hasEnd = [&]() {
                     for (const QJsonObject& m : msgs)
@@ -1214,6 +1317,20 @@ int main(int argc, char** argv)
                         CHECK(!m.value("connected").toBool() && !m.value("message").toString().isEmpty());
                         std::printf("Helper end -> %s\n", qPrintable(m.value("message").toString()));
                     }
+                // Lệnh đổi ưu tiên tuyến khi VPN chưa lên: một mục hợp lệ + mạng sai + metric quá lớn -> bỏ qua an toàn, nhật ký báo, tiến trình phụ VẪN sống.
+                s->write(QJsonDocument(QJsonObject{{"t", "metrics"},
+                                                   {"items", QJsonArray{QJsonObject{{"net", "10.0.0.0/8"}, {"metric", 500}},
+                                                                        QJsonObject{{"net", "khong-phai-mang"}, {"metric", 5}},
+                                                                        QJsonObject{{"net", "10.1.0.0/16"}, {"metric", 99999}}}}})
+                             .toJson(QJsonDocument::Compact) + '\n');
+                auto hasSkipLog = [&]() {
+                    for (const QJsonObject& m : msgs)
+                        if (m.value("t").toString() == "log" && m.value("text").toString().contains(QString::fromUtf8("Bỏ qua đổi ưu tiên tuyến")))
+                            return true;
+                    return false;
+                };
+                CHECK(waitUntil(hasSkipLog, 10000));
+                CHECK(helper.state() == QProcess::Running);
                 // Đóng kênh điều khiển (như ứng dụng chính thoát) -> tiến trình phụ phải tự thoát.
                 s->abort();
             }

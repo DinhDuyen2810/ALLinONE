@@ -3,6 +3,7 @@
 #include "TunnelEngine.h"
 
 #include <QCoreApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
@@ -56,6 +57,12 @@ int runVpnHelper(int argc, char* argv[])
                      [&](const QString& hp, const QString& sha, const QString& subject, const QString& issuer) {
                          send({{"t", "cert"}, {"host", hp}, {"sha256", sha}, {"subject", subject}, {"issuer", issuer}});
                      });
+    QObject::connect(&engine, &TunnelEngine::routesReady, &app, [&](const QList<IpRoute>& routes) {
+        QJsonArray arr;
+        for (const IpRoute& r : routes)
+            arr.append(DirectVpn::routeToString(r));
+        send({{"t", "routes"}, {"routes", arr}});
+    });
     QObject::connect(&engine, &TunnelEngine::connected, &app, [&](const QString& summary) { send({{"t", "up"}, {"summary", summary}}); });
     QObject::connect(&engine, &TunnelEngine::finished, &app, [&](bool wasUp, const QString& message) {
         send({{"t", "end"}, {"connected", wasUp}, {"message", message}});
@@ -99,6 +106,7 @@ int runVpnHelper(int argc, char* argv[])
                 job.password = m.value("pass").toString();
                 job.realm = m.value("realm").toString();
                 job.psk = m.value("psk").toString();
+                job.adapterName = m.value("adapter").toString();
                 const QJsonObject pins = m.value("pins").toObject();
                 for (auto it = pins.begin(); it != pins.end(); ++it)
                     job.pins.insert(it.key(), it.value().toString());
@@ -106,6 +114,21 @@ int runVpnHelper(int argc, char* argv[])
             }
             else if (t == QLatin1String("otp"))
                 engine.provideOtp(m.value("code").toString());
+            else if (t == QLatin1String("metrics"))
+            {
+                // Ứng dụng chính đổi ưu tiên tuyến khi nhiều VPN khai cùng mạng đích. Chỉ nhận mạng hợp lệ + metric hợp lý.
+                QList<RouteMetric> items;
+                const QJsonArray arr = m.value("items").toArray();
+                for (const QJsonValue& v : arr)
+                {
+                    const QJsonObject o = v.toObject();
+                    IpRoute net;
+                    const int metric = o.value("metric").toInt(-1);
+                    if (DirectVpn::parseRoute(o.value("net").toString(), &net) && metric >= 0 && metric <= 9999)
+                        items.append(RouteMetric{net, static_cast<quint32>(metric)});
+                }
+                engine.setRouteMetrics(items);
+            }
             else if (t == QLatin1String("stop"))
                 engine.stop(QStringLiteral("Đã ngắt kết nối."));
             else if (t == QLatin1String("quit"))

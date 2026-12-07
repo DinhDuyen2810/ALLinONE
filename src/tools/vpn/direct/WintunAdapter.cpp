@@ -28,8 +28,18 @@ using AllocateSendFn = BYTE*(WINAPI*)(void*, DWORD);
 using SendFn = VOID(WINAPI*)(void*, const BYTE*);
 
 constexpr DWORD kRingCapacity = 0x400000; // 4 MiB (giữa MIN 128KiB và MAX 64MiB)
-// GUID cố định cho adapter "OneForAll VPN" - Windows tạo hồ sơ mạng (NLA) ổn định thay vì mỗi lần một mạng mới.
-constexpr GUID kAdapterGuid = {0x6f4a1e52, 0x3c1d, 0x4b9a, {0x9e, 0x51, 0x0a, 0x11, 0xf0, 0x7a, 0x55, 0x01}};
+// GUID của adapter lấy từ TÊN (DirectVpn::adapterGuidForName) - Windows tạo hồ sơ mạng (NLA) ổn định thay vì mỗi lần một mạng mới;
+// tên mặc định "OneForAll VPN" vẫn dùng đúng GUID cố định của các bản cũ.
+GUID guidOf(const QUuid& u)
+{
+    GUID g;
+    g.Data1 = u.data1;
+    g.Data2 = u.data2;
+    g.Data3 = u.data3;
+    for (int i = 0; i < 8; ++i)
+        g.Data4[i] = u.data4[i];
+    return g;
+}
 
 QString winError(DWORD e)
 {
@@ -119,7 +129,8 @@ bool WintunAdapter::open(const QString& name, QString* error)
     if (void* stale = m_fn->open(nameW.c_str()))
         m_fn->close(stale);
 
-    m_adapter = m_fn->create(nameW.c_str(), L"OneForAll", &kAdapterGuid);
+    const GUID adapterGuid = guidOf(DirectVpn::adapterGuidForName(name));
+    m_adapter = m_fn->create(nameW.c_str(), L"OneForAll", &adapterGuid);
     if (!m_adapter && GetLastError() != ERROR_ACCESS_DENIED)
         m_adapter = m_fn->create(nameW.c_str(), L"OneForAll", nullptr); // GUID cố định đang bị adapter cũ giữ
     if (!m_adapter)
@@ -264,7 +275,93 @@ bool NetConfigurator::addRoute(quint64 luid, const IpRoute& dest, quint32 nextHo
             *error = QStringLiteral("Không thêm được tuyến %1: %2").arg(DirectVpn::routeToString(dest), winError(r));
         return false;
     }
-    m_added << AddedRoute{luid, dest, nextHop};
+    m_added << AddedRoute{luid, dest, nextHop, metric};
+    return true;
+}
+
+namespace
+{
+/// /32 của máy chủ DNS NỘI BỘ (RFC 1918) mà các tuyến chia không phủ tới - thiếu thì truy vấn DNS đi ra mạng thường và thất bại.
+QList<IpRoute> dnsHostRoutes(const TunnelConfig& cfg)
+{
+    QList<IpRoute> out;
+    for (const QString& d : cfg.dns)
+    {
+        quint32 a = 0;
+        if (!DirectVpn::parseIpv4(d, &a) || !DirectVpn::isPrivateIpv4(a))
+            continue;
+        bool covered = false;
+        for (const IpRoute& in : cfg.includeRoutes)
+        {
+            const quint32 mask = in.prefix == 0 ? 0u : (0xFFFFFFFFu << (32 - in.prefix));
+            covered = covered || (a & mask) == in.network;
+        }
+        if (!covered)
+            out << IpRoute{a, 32};
+    }
+    return out;
+}
+} // namespace
+
+QList<IpRoute> NetConfigurator::plannedRoutes(const TunnelConfig& cfg)
+{
+    QList<IpRoute> out;
+    auto add = [&out](const IpRoute& r) {
+        if (!out.contains(r))
+            out << r;
+    };
+    if (cfg.fullTunnel())
+    {
+        add(IpRoute{0x00000000u, 1});
+        add(IpRoute{0x80000000u, 1});
+        return out;
+    }
+    for (const IpRoute& in : cfg.includeRoutes)
+        add(in);
+    for (const IpRoute& r : dnsHostRoutes(cfg))
+        add(r);
+    return out;
+}
+
+bool NetConfigurator::setRouteMetric(quint64 luid, const IpRoute& dest, quint32 metric, QString* error)
+{
+    int idx = -1;
+    for (int i = 0; i < m_added.size(); ++i)
+        if (m_added[i].luid == luid && m_added[i].dest == dest)
+            idx = i;
+    if (idx < 0)
+    {
+        if (error)
+            *error = QStringLiteral("Tuyến %1 không do VPN này thêm - không đổi ưu tiên.").arg(DirectVpn::routeToString(dest));
+        return false;
+    }
+    MIB_IPFORWARD_ROW2 row;
+    InitializeIpForwardEntry(&row);
+    row.InterfaceLuid.Value = luid;
+    row.DestinationPrefix.Prefix = v4(dest.network);
+    row.DestinationPrefix.PrefixLength = static_cast<UINT8>(dest.prefix);
+    row.NextHop = v4(m_added[idx].nextHop);
+    DWORD r = GetIpForwardEntry2(&row);
+    if (r != NO_ERROR)
+    {
+        if (error)
+            *error = QStringLiteral("Không đọc được tuyến %1: %2").arg(DirectVpn::routeToString(dest), winError(r));
+        return false;
+    }
+    if (row.Metric == metric)
+    {
+        m_added[idx].metric = metric;
+        return true;
+    }
+    row.Metric = metric;
+    r = SetIpForwardEntry2(&row);
+    if (r != NO_ERROR)
+    {
+        if (error)
+            *error = QStringLiteral("Không đổi được ưu tiên tuyến %1: %2").arg(DirectVpn::routeToString(dest), winError(r));
+        return false;
+    }
+    m_added[idx].metric = metric;
     return true;
 }
 
@@ -335,20 +432,8 @@ bool NetConfigurator::apply(quint64 adapterLuid, const TunnelConfig& cfg, quint3
         // riêng - không có tuyến /32 thì truy vấn DNS đi ra Wi-Fi và thất bại, tên miền nội bộ không phân giải
         // được (đã gặp THẬT với FortiGate của người dùng: ping 10.45.1.20 đi qua Wi-Fi). Chỉ thêm cho địa chỉ
         // dải riêng (RFC 1918) - DNS công cộng như 8.8.8.8 vẫn đi đường thường.
-        for (const QString& d : cfg.dns)
-        {
-            quint32 a = 0;
-            if (!DirectVpn::parseIpv4(d, &a) || !DirectVpn::isPrivateIpv4(a))
-                continue;
-            bool covered = false;
-            for (const IpRoute& in : cfg.includeRoutes)
-            {
-                const quint32 mask = in.prefix == 0 ? 0u : (0xFFFFFFFFu << (32 - in.prefix));
-                covered = covered || (a & mask) == in.network;
-            }
-            if (!covered)
-                addRoute(adapterLuid, IpRoute{a, 32}, 0, 0, nullptr);
-        }
+        for (const IpRoute& r : dnsHostRoutes(cfg))
+            addRoute(adapterLuid, r, 0, 0, nullptr);
     }
 
     // 4) DNS (SetInterfaceDnsSettings - Windows 10 2004+; nạp động vì header MinGW chưa có).

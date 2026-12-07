@@ -19,6 +19,8 @@
 #include "tools/security/SecurityGatewayWindow.h"
 #include "tools/vpn/AddVpnProfileDialog.h"
 #include "tools/vpn/VpnControlWindow.h"
+#include "tools/vpn/ThirdPartyVpnTab.h"
+#include "tools/vpn/engine/VpnRouteConflicts.h"
 #include "tools/wifi/WifiWindow.h"
 
 #include <QApplication>
@@ -91,6 +93,29 @@ void snap(QWidget* w, const QString& tool, const QString& dir)
                     settle(100);
                 std::printf("AppsTab: quet xong (%s), %d dong\n", apps->isScanningNow() ? "CHUA XONG - het gio" : "ok", apps->visibleRowCount());
             }
+        }
+    }
+    // UI_SNAPSHOT_VPN_ROUTES=1: nạp dữ liệu MẪU vào tab "VPN đã cài sẵn" + "Route trùng" (3 phiên GIẢ: không nối VPN thật, không tạo adapter).
+    if (tool == QLatin1String("vpn") && !qEnvironmentVariableIsEmpty("UI_SNAPSHOT_VPN_ROUTES"))
+    {
+        auto* third = w->findChild<ThirdPartyVpnTab*>();
+        auto* model = w->findChild<RouteConflictModel*>();
+        if (third && model)
+        {
+            auto R = [](const char* t) {
+                IpRoute r;
+                DirectVpn::parseRoute(QString::fromLatin1(t), &r);
+                return r;
+            };
+            third->addFakeSessionForTest("FortiClient|VPN_LAO", "VPN_LAO", true);
+            third->addFakeSessionForTest("FortiClient|V2VPN", "V2VPN", true);
+            third->addFakeSessionForTest("GlobalProtect|CMAP_PA", "CMAP_PA", true);
+            model->setRoutes("FortiClient|VPN_LAO", {R("172.16.6.0/24"), R("172.16.7.0/24"), R("10.1.0.0/16"), R("192.168.100.0/24")});
+            model->setRoutes("FortiClient|V2VPN", {R("172.16.6.0/24"), R("172.16.7.0/24"), R("172.16.0.0/16"), R("10.20.0.0/16")});
+            model->setRoutes("GlobalProtect|CMAP_PA", {R("172.16.6.0/24"), R("10.1.0.0/16"), R("10.10.10.53/32")});
+            model->setPreferred(R("172.16.7.0/24"), "FortiClient|V2VPN");
+            settle(300);
+            std::printf("VPN: nap du lieu mau route trung (3 phien gia)\n");
         }
     }
     const QSize def = w->size();

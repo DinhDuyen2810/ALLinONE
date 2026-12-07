@@ -24,6 +24,11 @@
 #include "tools/vpn/engine/ConnectivityTester.h"
 #include "tools/vpn/engine/ThirdPartyVpnScanner.h"
 #include "tools/vpn/engine/WireGuardController.h"
+#include "tools/vpn/engine/VpnRouteConflicts.h"
+#include "tools/vpn/direct/DirectVpnTypes.h"
+#include "tools/vpn/direct/WintunAdapter.h"
+#include <QPair>
+#include <QUuid>
 
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -1320,6 +1325,231 @@ SERVICE_NAME: WireGuardTunnel$NL-Proton
             CHECK(!list[2].splitTunneling); // thiếu trường (bản cũ) -> mặc định toàn bộ lưu lượng (an toàn: có chặn)
         }
         CHECK(VpnController::internal::buildListConnectionsScript().contains("SplitTunneling"));
+    }
+
+    // ---- Nhiều VPN cùng lúc (v1.35.0): tên/GUID adapter riêng theo hồ sơ, tuyến dự kiến, mô hình route trùng ----
+    {
+        // Tên adapter: mỗi hồ sơ một adapter RIÊNG; ký tự cấm bị thay, độ dài bị cắt, rỗng -> tên mặc định cũ
+        CHECK(DirectVpn::defaultAdapterName() == "OneForAll VPN");
+        CHECK(DirectVpn::adapterNameForProfile("VPN_LAO") == "OneForAll - VPN_LAO");
+        CHECK(DirectVpn::adapterNameForProfile("") == DirectVpn::defaultAdapterName() && DirectVpn::adapterNameForProfile("   ") == DirectVpn::defaultAdapterName());
+        CHECK(DirectVpn::sanitizeAdapterName("a\\b/c:d*e?f\"g<h>i|j") == "a_b_c_d_e_f_g_h_i_j");
+        CHECK(DirectVpn::sanitizeAdapterName("VPN Cơ quan (Hà Nội) - 2") == "VPN Cơ quan (Hà Nội) - 2"); // chữ có dấu được giữ
+        CHECK(DirectVpn::sanitizeAdapterName(QString(200, 'x')).size() == 60);
+        CHECK(DirectVpn::sanitizeAdapterName("   ") == DirectVpn::defaultAdapterName() && DirectVpn::sanitizeAdapterName("").isEmpty() == false);
+        CHECK(!DirectVpn::adapterNameForProfile("x\ny\tz").contains('\n') && !DirectVpn::adapterNameForProfile("x\ny\tz").contains('\t'));
+        // GUID ổn định theo tên: tên mặc định giữ GUID cố định của bản cũ; hai hồ sơ khác nhau -> hai GUID khác nhau
+        CHECK(DirectVpn::adapterGuidForName(DirectVpn::defaultAdapterName()) == QUuid(QStringLiteral("{6f4a1e52-3c1d-4b9a-9e51-0a11f07a5501}")));
+        CHECK(DirectVpn::adapterGuidForName("OneForAll - A") == DirectVpn::adapterGuidForName("OneForAll - A"));
+        CHECK(DirectVpn::adapterGuidForName("OneForAll - A") == DirectVpn::adapterGuidForName("ONEFORALL - a"));
+        CHECK(DirectVpn::adapterGuidForName("OneForAll - A") != DirectVpn::adapterGuidForName("OneForAll - B"));
+        CHECK(!DirectVpn::adapterGuidForName("OneForAll - A").isNull() && DirectVpn::adapterGuidForName("OneForAll - A") != DirectVpn::adapterGuidForName(DirectVpn::defaultAdapterName()));
+
+        auto R = [](const char* s) {
+            IpRoute r;
+            DirectVpn::parseRoute(QString::fromLatin1(s), &r);
+            return r;
+        };
+        // Tuyến mà một cấu hình sẽ đặt lên adapter (hàm thuần, không cần Administrator)
+        {
+            TunnelConfig full;
+            full.ipv4 = "10.9.9.2";
+            const QList<IpRoute> p = NetConfigurator::plannedRoutes(full);
+            CHECK(p.size() == 2 && p.contains(R("0.0.0.0/1")) && p.contains(R("128.0.0.0/1")));
+            TunnelConfig split;
+            split.ipv4 = "10.9.9.2";
+            split.includeRoutes = {R("10.0.0.0/8"), R("172.16.6.0/24"), R("10.0.0.0/8")}; // trùng lặp trong cùng cấu hình
+            split.dns = {"10.1.1.1", "172.20.0.5", "8.8.8.8", "khong-phai-ip"};
+            const QList<IpRoute> q = NetConfigurator::plannedRoutes(split);
+            // 10.1.1.1 đã nằm trong 10.0.0.0/8; 8.8.8.8 là DNS công cộng (không thêm /32); 172.20.0.5 riêng + chưa phủ -> thêm /32
+            CHECK(q.size() == 3 && q.contains(R("10.0.0.0/8")) && q.contains(R("172.16.6.0/24")) && q.contains(R("172.20.0.5/32")));
+            CHECK(!q.contains(R("10.1.1.1/32")) && !q.contains(R("8.8.8.8/32")));
+        }
+
+        // Phủ mạng
+        CHECK(VpnRoutes::covers(R("10.0.0.0/8"), R("10.5.0.0/16")) && !VpnRoutes::covers(R("10.5.0.0/16"), R("10.0.0.0/8")));
+        CHECK(VpnRoutes::covers(R("10.0.0.0/8"), R("10.0.0.0/8")) && VpnRoutes::covers(R("0.0.0.0/0"), R("192.168.1.0/24")));
+        CHECK(!VpnRoutes::covers(R("10.0.0.0/8"), R("11.0.0.0/8")) && !VpnRoutes::covers(R("192.168.1.0/24"), R("192.168.2.0/24")));
+
+        // ---- RouteConflictModel ----
+        QTemporaryDir prefDir;
+        CHECK(prefDir.isValid());
+        const QString prefFile = prefDir.path() + "/route_prefs.json";
+        RouteConflictModel m;
+        m.setStoreFile(prefFile);
+        QList<QPair<QString, QList<RouteMetric>>> sent;
+        int changedCount = 0;
+        QObject::connect(&m, &RouteConflictModel::metricsChanged, [&](const QString& id, const QList<RouteMetric>& items) { sent.append({id, items}); });
+        QObject::connect(&m, &RouteConflictModel::changed, [&]() { ++changedCount; });
+
+        m.addSession("A", "VPN A");
+        CHECK(m.sessions().size() == 1 && !m.sessions()[0].reported && m.sessionName("A") == "VPN A" && m.conflicts().isEmpty() && m.uniques().isEmpty());
+        m.setRoutes("A", {R("10.0.0.0/8"), R("172.16.6.0/24"), R("192.168.50.0/24"), R("172.16.6.0/24")}); // trùng lặp trong cùng một VPN bị gộp
+        CHECK(m.sessions()[0].routes.size() == 3 && m.sessions()[0].reported);
+        CHECK(m.conflicts().isEmpty() && m.uniques().size() == 3 && sent.isEmpty()); // một VPN: không có gì để trùng, không đổi metric nào
+        m.addSession("B", "VPN B");
+        CHECK(m.conflicts().isEmpty()); // B chưa báo tuyến -> chưa tính
+        m.setRoutes("B", {R("172.16.6.0/24"), R("10.5.0.0/16"), R("192.168.60.0/24")});
+
+        // Một route trùng; mặc định ưu tiên VPN nối TRƯỚC (A) - VPN nối sau (B) bị hạ metric ngay
+        QList<VpnRoutes::Conflict> cf = m.conflicts();
+        CHECK(cf.size() == 1 && cf[0].net == R("172.16.6.0/24") && cf[0].sessionIds == QStringList({"A", "B"}) && cf[0].preferredId == "A" && !cf[0].userChosen);
+        CHECK(m.preferredFor(R("172.16.6.0/24")) == "A" && m.preferredFor(R("10.0.0.0/8")) == "A" && m.preferredFor(R("1.2.3.0/24")).isEmpty());
+        CHECK(sent.size() == 1 && sent[0].first == "B" && sent[0].second.size() == 1 && sent[0].second[0].net == R("172.16.6.0/24") &&
+              sent[0].second[0].metric == VpnRoutes::kDemotedMetric);
+        CHECK(m.conflictCountFor("A") == 1 && m.conflictCountFor("B") == 1 && m.conflictCountFor("Z") == 0);
+        {
+            const QList<RouteMetric> da = m.desiredMetrics("A"), db = m.desiredMetrics("B");
+            bool aAllActive = da.size() == 3, bDup = false, bOthers = true;
+            for (const RouteMetric& x : da)
+                aAllActive = aAllActive && x.metric == VpnRoutes::kActiveMetric;
+            for (const RouteMetric& x : db)
+            {
+                if (x.net == R("172.16.6.0/24"))
+                    bDup = x.metric == VpnRoutes::kDemotedMetric;
+                else
+                    bOthers = bOthers && x.metric == VpnRoutes::kActiveMetric;
+            }
+            CHECK(aAllActive && db.size() == 3 && bDup && bOthers);
+            CHECK(m.desiredMetrics("Z").isEmpty());
+        }
+        // Route không trùng + ghi chú chồng lấn (route dài hơn thắng)
+        {
+            const QList<VpnRoutes::SingleRoute> u = m.uniques();
+            CHECK(u.size() == 4); // A: 10/8 + 192.168.50/24; B: 10.5/16 + 192.168.60/24 (172.16.6/24 là route trùng)
+            QString note10, note105;
+            for (const VpnRoutes::SingleRoute& s : u)
+            {
+                if (s.net == R("10.0.0.0/8"))
+                    note10 = s.note;
+                if (s.net == R("10.5.0.0/16"))
+                    note105 = s.note;
+            }
+            CHECK(note105.contains("nằm trong 10.0.0.0/8 của VPN A"));
+            CHECK(note10.contains("10.5.0.0/16 của VPN B") && note10.contains("dài hơn"));
+            CHECK(u.first().sessionId == "A" && u.last().sessionId == "B"); // theo thứ tự nối
+        }
+
+        // Người dùng chọn VPN B: A bị hạ, B được ưu tiên - chỉ phát phần CHÊNH
+        sent.clear();
+        CHECK(m.setPreferred(R("172.16.6.0/24"), "B"));
+        CHECK(m.preferredFor(R("172.16.6.0/24")) == "B" && m.conflicts()[0].userChosen && m.savedPreferenceCount() == 1);
+        CHECK(sent.size() == 2);
+        for (const auto& s : sent)
+            CHECK(s.second.size() == 1 && s.second[0].net == R("172.16.6.0/24") &&
+                  s.second[0].metric == (s.first == "B" ? VpnRoutes::kActiveMetric : VpnRoutes::kDemotedMetric));
+        sent.clear();
+        CHECK(m.setPreferred(R("172.16.6.0/24"), "B") && sent.isEmpty()); // chọn lại cùng lựa chọn: không gửi gì thêm
+        CHECK(!m.setPreferred(R("172.16.6.0/24"), "Z"));            // phiên không tồn tại
+        CHECK(!m.setPreferred(R("10.0.0.0/8"), "A"));               // route không trùng không có gì để chọn
+        CHECK(!m.setPreferred(R("192.168.60.0/24"), "A"));          // A không mang route này
+        CHECK(changedCount > 0);
+
+        // Lựa chọn được NHỚ (theo mã phiên): dựng lại mô hình mới, nối A rồi B -> vẫn ưu tiên B
+        {
+            RouteConflictModel m2;
+            m2.setStoreFile(prefFile);
+            CHECK(m2.savedPreferenceCount() == 1);
+            QList<QPair<QString, QList<RouteMetric>>> sent2;
+            QObject::connect(&m2, &RouteConflictModel::metricsChanged, [&](const QString& id, const QList<RouteMetric>& items) { sent2.append({id, items}); });
+            m2.addSession("A", "VPN A");
+            m2.setRoutes("A", {R("172.16.6.0/24")});
+            CHECK(m2.conflicts().isEmpty() && sent2.isEmpty()); // chỉ A: chưa có gì trùng
+            m2.addSession("B", "VPN B");
+            m2.setRoutes("B", {R("172.16.6.0/24")});
+            CHECK(m2.preferredFor(R("172.16.6.0/24")) == "B" && m2.conflicts()[0].userChosen);
+            CHECK(sent2.size() == 1 && sent2[0].first == "A" && sent2[0].second[0].metric == VpnRoutes::kDemotedMetric); // A bị hạ ngay khi B lên
+        }
+
+        // Về mặc định: xóa lựa chọn đã lưu (cả trong tệp)
+        sent.clear();
+        m.resetPreferences();
+        CHECK(m.savedPreferenceCount() == 0 && m.preferredFor(R("172.16.6.0/24")) == "A" && !m.conflicts()[0].userChosen);
+        CHECK(sent.size() == 2); // A lại là ưu tiên, B lại bị hạ
+        {
+            RouteConflictModel m3;
+            m3.setStoreFile(prefFile);
+            CHECK(m3.savedPreferenceCount() == 0);
+        }
+
+        // Ngắt VPN: route của nó biến mất; VPN còn lại được TRẢ metric ưu tiên khi hết trùng
+        sent.clear();
+        m.removeSession("A");
+        CHECK(m.sessions().size() == 1 && m.conflicts().isEmpty() && m.uniques().size() == 3);
+        CHECK(sent.size() == 1 && sent[0].first == "B" && sent[0].second.size() == 1 && sent[0].second[0].net == R("172.16.6.0/24") &&
+              sent[0].second[0].metric == VpnRoutes::kActiveMetric);
+        m.removeSession("khong-co"); // không có gì xảy ra
+        CHECK(m.sessions().size() == 1);
+
+        // Đường hầm toàn phần của cả hai VPN: hai nửa 0/1 + 128/1 đều trùng; ba VPN cùng một route
+        {
+            RouteConflictModel m4;
+            QList<QPair<QString, QList<RouteMetric>>> sent4;
+            QObject::connect(&m4, &RouteConflictModel::metricsChanged, [&](const QString& id, const QList<RouteMetric>& items) { sent4.append({id, items}); });
+            m4.setRoutes("A", {R("0.0.0.0/1"), R("128.0.0.0/1")});
+            m4.setRoutes("B", {R("0.0.0.0/1"), R("128.0.0.0/1"), R("10.9.0.0/16")});
+            m4.setRoutes("C", {R("10.9.0.0/16"), R("0.0.0.0/1")});
+            CHECK(m4.sessionName("A") == "A"); // setRoutes tự tạo phiên chưa có
+            const QList<VpnRoutes::Conflict> c4 = m4.conflicts();
+            CHECK(c4.size() == 3 && c4[0].net == R("0.0.0.0/1") && c4[0].sessionIds == QStringList({"A", "B", "C"}) && c4[1].net == R("10.9.0.0/16") &&
+                  c4[1].sessionIds == QStringList({"B", "C"}) && c4[2].net == R("128.0.0.0/1"));
+            CHECK(m4.conflictCountFor("A") == 2 && m4.conflictCountFor("B") == 3 && m4.conflictCountFor("C") == 2);
+            // route toàn phần bị trùng nên không nằm ở bảng "không trùng"
+            CHECK(m4.uniques().isEmpty());
+            sent4.clear();
+            CHECK(m4.setPreferred(R("0.0.0.0/1"), "C"));
+            // A (đang ưu tiên mặc định) và B (đã bị hạ) đổi theo cách khác nhau: A hạ, C lên; B vẫn bị hạ (không phát lại)
+            bool aDemoted = false, cPromoted = false, bTouched = false;
+            for (const auto& s : sent4)
+            {
+                if (s.first == "A")
+                    aDemoted = s.second.size() == 1 && s.second[0].metric == VpnRoutes::kDemotedMetric;
+                if (s.first == "C")
+                    cPromoted = s.second.size() == 1 && s.second[0].metric == VpnRoutes::kActiveMetric;
+                if (s.first == "B")
+                    bTouched = true;
+            }
+            CHECK(aDemoted && cPromoted && !bTouched);
+            sent4.clear();
+            CHECK(m4.setPreferred(R("0.0.0.0/1"), "B"));
+            bool cDemoted = false, bPromoted = false, aTouched = false;
+            for (const auto& s : sent4)
+            {
+                if (s.first == "C")
+                    cDemoted = s.second.size() == 1 && s.second[0].metric == VpnRoutes::kDemotedMetric;
+                if (s.first == "B")
+                    bPromoted = s.second.size() == 1 && s.second[0].metric == VpnRoutes::kActiveMetric;
+                if (s.first == "A")
+                    aTouched = true;
+            }
+            CHECK(cDemoted && bPromoted && !aTouched); // A vẫn bị hạ từ lần trước: KHÔNG gửi lại
+            // Bỏ phiên ưu tiên (B): lựa chọn đã lưu không còn áp dụng được -> quay về mặc định (A nối trước)
+            m4.removeSession("B");
+            CHECK(m4.preferredFor(R("0.0.0.0/1")) == "A");
+            // Không có tệp lưu (đường dẫn rỗng) thì không ghi gì
+            RouteConflictModel m5;
+            m5.setStoreFile(QString());
+            m5.setRoutes("A", {R("10.0.0.0/8")});
+            m5.setRoutes("B", {R("10.0.0.0/8")});
+            CHECK(m5.setPreferred(R("10.0.0.0/8"), "B") && m5.preferredFor(R("10.0.0.0/8")) == "B");
+        }
+        // Tệp lưu hỏng/ký tự lạ: bỏ qua, không làm hỏng mô hình
+        {
+            QFile bad(prefDir.path() + "/bad.json");
+            CHECK(bad.open(QIODevice::WriteOnly));
+            bad.write("{ day khong phai json ]]");
+            bad.close();
+            RouteConflictModel m6;
+            m6.setStoreFile(bad.fileName());
+            CHECK(m6.savedPreferenceCount() == 0);
+            QFile weird(prefDir.path() + "/weird.json");
+            CHECK(weird.open(QIODevice::WriteOnly));
+            weird.write(R"({"prefs":{"khong-phai-mang":"A","10.0.0.0/8":"","10.0.0.5/8":"B"}})");
+            weird.close();
+            RouteConflictModel m7;
+            m7.setStoreFile(weird.fileName());
+            CHECK(m7.savedPreferenceCount() == 1); // chỉ mục hợp lệ; "10.0.0.5/8" được chuẩn hóa về 10.0.0.0/8
+        }
     }
 
     std::printf("passed=%d failed=%d\n", g_pass, g_fail);

@@ -8,6 +8,8 @@
 #include <QPointer>
 #include <QString>
 
+#include <functional>
+
 class QLocalServer;
 class QLocalSocket;
 class QTimer;
@@ -30,6 +32,7 @@ public:
         QString username;
         QString password;
         QString psk; ///< khóa chia sẻ trước - chỉ FortiGate IPsec (IKEv1)
+        QString adapterName; ///< tên adapter ảo RIÊNG của phiên (nhiều VPN cùng lúc); rỗng = "OneForAll VPN"
     };
 
     explicit DirectVpnSession(QObject* parent = nullptr);
@@ -42,8 +45,16 @@ public:
     void trustAndRetry(const QString& hostPort, const QString& sha256);
     /// Ngắt kết nối và cho tiến trình phụ thoát (nó tự gỡ tuyến/adapter trước khi thoát).
     void disconnectVpn();
+    /// Chỉ GỬI lệnh thoát cho tiến trình phụ (không chờ) - gọi cho nhiều phiên trước rồi mới shutdown() từng phiên để các tiến trình dọn dẹp SONG SONG.
+    void requestQuit();
+    /// Đổi metric (ưu tiên) các tuyến của phiên đang chạy - khi nhiều VPN khai cùng một mạng đích. Bỏ qua nếu chưa nối.
+    void setRouteMetrics(const QList<RouteMetric>& items);
     /// Dừng hẳn, chờ tối đa waitMs để tiến trình phụ dọn dẹp - gọi khi đóng cửa sổ/thoát ứng dụng.
     void shutdown(int waitMs);
+
+    /// CHỈ test: thay việc khởi chạy tiến trình phụ (UAC) bằng một hàm tự dựng "tiến trình phụ giả" nối vào kênh điều khiển (pipeName + token).
+    using HelperLauncher = std::function<bool(const QString& pipeName, const QString& token, QString* error)>;
+    void setHelperLauncherForTest(HelperLauncher launcher) { m_testLauncher = std::move(launcher); }
 
     bool isActive() const { return m_active; }
     bool isConnected() const { return m_connected; }
@@ -56,6 +67,8 @@ signals:
     void otpRequested(QString prompt, bool pushAvailable);
     void certificateUntrusted(QString hostPort, QString sha256, QString subject, QString issuer);
     void connected(QString summary);
+    /// Các tuyến VPN này đã đặt lên adapter (phát trước connected()).
+    void routesReported(QList<IpRoute> routes);
     void ended(bool wasConnected, QString message);
 
 private:
@@ -72,6 +85,7 @@ private:
     QByteArray m_token;
     QByteArray m_buf;
     QTimer* m_launchTimeout{nullptr};
+    HelperLauncher m_testLauncher;
     Request m_req;
     bool m_active{false};
     bool m_verified{false};

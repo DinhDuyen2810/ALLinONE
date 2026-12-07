@@ -60,6 +60,36 @@ void TunnelEngine::log(const QString& text)
     emit logMessage(text);
 }
 
+QString TunnelEngine::adapterName() const
+{
+    return m_job.adapterName.trimmed().isEmpty() ? kAdapterName : DirectVpn::sanitizeAdapterName(m_job.adapterName);
+}
+
+void TunnelEngine::setRouteMetrics(const QList<RouteMetric>& items)
+{
+    if (items.isEmpty())
+        return;
+    if (m_phase != Phase::Up || !m_adapter || !m_net)
+    {
+        log(QStringLiteral("Bỏ qua đổi ưu tiên tuyến: VPN chưa sẵn sàng hoặc không có adapter."));
+        return;
+    }
+    int ok = 0, bad = 0;
+    QString lastErr;
+    for (const RouteMetric& m : items)
+    {
+        QString err;
+        if (m_net->setRouteMetric(m_adapter->luid(), m.net, m.metric, &err))
+            ++ok;
+        else
+        {
+            ++bad;
+            lastErr = err;
+        }
+    }
+    log(QStringLiteral("Đổi ưu tiên tuyến: %1 thành công, %2 lỗi%3").arg(ok).arg(bad).arg(bad > 0 ? QStringLiteral(" (%1)").arg(lastErr) : QString()));
+}
+
 void TunnelEngine::start(const Job& job)
 {
     if (isRunning())
@@ -262,7 +292,7 @@ void TunnelEngine::onIkeEstablished(const IkeSession::Result& r)
         emit status(QStringLiteral("Đang tạo adapter mạng ảo..."));
         QString err;
         m_adapter = std::make_unique<WintunAdapter>();
-        if (!m_adapter->open(kAdapterName, &err)) { fail(err); return; }
+        if (!m_adapter->open(adapterName(), &err)) { fail(err); return; }
         m_net = std::make_unique<NetConfigurator>();
         if (!m_net->captureUnderlay(m_serverIp, &err)) { fail(err); return; }
         const int base = (m_cfg.mtu >= 576 && m_cfg.mtu <= 1500) ? m_cfg.mtu : 1400;
@@ -288,6 +318,7 @@ void TunnelEngine::onIkeEstablished(const IkeSession::Result& r)
                                               : QStringLiteral("%1 mạng nội bộ qua VPN").arg(m_cfg.includeRoutes.size());
     const QString summary = QStringLiteral("IP %1 · %2 · IPsec/ESP").arg(m_cfg.ipv4, routes);
     log(QStringLiteral("Đường hầm IPsec đã lên: %1").arg(summary));
+    emit routesReady(NetConfigurator::plannedRoutes(m_cfg));
     emit connected(summary);
 }
 
@@ -706,7 +737,7 @@ void TunnelEngine::openTunnel(quint32 serverIp)
         emit status(QStringLiteral("Đang tạo adapter mạng ảo..."));
         QString err;
         m_adapter = std::make_unique<WintunAdapter>();
-        if (!m_adapter->open(kAdapterName, &err))
+        if (!m_adapter->open(adapterName(), &err))
         {
             fail(err);
             return;
@@ -817,6 +848,7 @@ void TunnelEngine::onGpEspEstablished()
                                               : QStringLiteral("%1 mạng nội bộ qua VPN").arg(m_cfg.includeRoutes.size());
     const QString summary = QStringLiteral("IP %1 · %2 · ESP").arg(m_cfg.ipv4, routes);
     log(QStringLiteral("Đường hầm ESP đã lên: %1").arg(summary));
+    emit routesReady(NetConfigurator::plannedRoutes(m_cfg));
     emit connected(summary);
 }
 
@@ -978,6 +1010,7 @@ void TunnelEngine::onTunnelUp()
                                 .arg(m_cfg.ipv4, routes,
                                      m_cfg.dns.isEmpty() ? QString() : QStringLiteral(" · DNS %1").arg(m_cfg.dns.join(", ")));
     log(QStringLiteral("Đường hầm đã lên: %1 (MTU %2)").arg(summary).arg(mtu));
+    emit routesReady(NetConfigurator::plannedRoutes(m_cfg));
     emit connected(summary);
 }
 

@@ -450,6 +450,8 @@ add_library(vpn_core STATIC
     src/tools/vpn/engine/DirectProfileStore.cpp
     src/tools/vpn/engine/ThirdPartyVpnScanner.h
     src/tools/vpn/engine/ThirdPartyVpnScanner.cpp
+    src/tools/vpn/engine/VpnRouteConflicts.h
+    src/tools/vpn/engine/VpnRouteConflicts.cpp
     # Kết nối TRỰC TIẾP tới FortiGate SSL-VPN / GlobalProtect (client giao thức tự viết + adapter wintun.dll,
     # tầng mạng chạy trong tiến trình phụ nâng quyền "--vpn-helper").
     src/tools/vpn/direct/DirectVpnTypes.h
@@ -557,6 +559,10 @@ target_link_libraries(forti_login_probe PRIVATE vpn_core Qt6::Network)
 add_executable(vpn_wintun_real_check EXCLUDE_FROM_ALL tests/vpn_wintun_real_check.cpp)
 target_link_libraries(vpn_wintun_real_check PRIVATE vpn_core)
 
+# ---- KIỂM TRA TAY (CẦN Administrator, tạo HAI adapter THẬT, chỉ dải 198.18/15-198.19/16): nhiều VPN cùng lúc + đổi metric tuyến trùng - xem đầu tests/vpn_multi_route_real_check.cpp ----
+add_executable(vpn_multi_route_real_check EXCLUDE_FROM_ALL tests/vpn_multi_route_real_check.cpp)
+target_link_libraries(vpn_multi_route_real_check PRIVATE vpn_core)
+
 # ---- KIỂM TRA TAY (gọi máy chủ VPN THẬT trong hồ sơ, KHÔNG gửi thông tin đăng nhập): TLS + vân tay chứng chỉ +
 # endpoint không cần đăng nhập của FortiGate/GlobalProtect: cmake --build build --target vpn_direct_real_probe ----
 add_executable(vpn_direct_real_probe EXCLUDE_FROM_ALL tests/vpn_direct_real_probe.cpp)
@@ -590,6 +596,8 @@ add_library(vpn_ui STATIC
     src/tools/vpn/ConnectivityTab.cpp
     src/tools/vpn/ThirdPartyVpnTab.h
     src/tools/vpn/ThirdPartyVpnTab.cpp
+    src/tools/vpn/RouteConflictsTab.h
+    src/tools/vpn/RouteConflictsTab.cpp
     src/tools/vpn/VpnControlWindow.h
     src/tools/vpn/VpnControlWindow.cpp
 )

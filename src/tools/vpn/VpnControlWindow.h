@@ -4,6 +4,8 @@
 
 class QTabWidget;
 class ConnectivityTab;
+class RouteConflictModel;
+class RouteConflictsTab;
 class ThirdPartyVpnTab;
 class VpnGateTab;
 class VpnTab;
@@ -42,4 +44,6 @@ private:
     VpnTab* m_vpnTab{nullptr};
     WireGuardTab* m_wireGuardTab{nullptr};
     ThirdPartyVpnTab* m_thirdPartyTab{nullptr};
+    RouteConflictModel* m_routeModel{nullptr}; ///< route của các VPN trực tiếp đang nối - chia sẻ giữa tab "VPN đã cài sẵn" và tab "Route trùng"
+    RouteConflictsTab* m_routeTab{nullptr};
 };

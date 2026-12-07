@@ -3,6 +3,7 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <QUuid>
 
 /// Kết nối TRỰC TIẾP trong ứng dụng (không mở FortiClient/GlobalProtect) tới máy chủ VPN doanh nghiệp đã
 /// cấu hình sẵn trên máy. Ứng dụng tự nói giao thức của máy chủ (client tự viết, tham chiếu đặc tả công khai
@@ -22,6 +23,13 @@ struct IpRoute
     int prefix{0};
 
     bool operator==(const IpRoute& o) const { return network == o.network && prefix == o.prefix; }
+};
+
+/// Đổi metric (độ ưu tiên) của MỘT tuyến VPN đã cài: metric nhỏ hơn = được chọn trước khi nhiều VPN khai cùng mạng đích.
+struct RouteMetric
+{
+    IpRoute net;
+    quint32 metric{0};
 };
 
 /// Cấu hình mạng máy chủ cấp cho phiên VPN (gộp từ XML cấu hình + thương lượng PPP/IPCP).
@@ -57,6 +65,15 @@ bool parseRoute(const QString& text, IpRoute* out);
 /// Dạng ip + mặt nạ rời (Fortinet: ip="10.11.1.0" mask="255.255.255.0").
 bool parseRoute(const QString& ip, const QString& mask, IpRoute* out);
 QString routeToString(const IpRoute& r);
+
+/// Tên adapter ảo mặc định ("OneForAll VPN") - tên cũ của bản chỉ có MỘT kết nối.
+QString defaultAdapterName();
+/// Làm sạch tên adapter (Windows/wintun): chỉ giữ chữ/số/khoảng trắng/"-_.()", ký tự khác thành '_', cắt còn 60 ký tự; rỗng -> tên mặc định.
+QString sanitizeAdapterName(const QString& name);
+/// Tên adapter riêng cho một hồ sơ: "OneForAll - <tên hồ sơ>" (đã làm sạch) - mỗi VPN cần adapter RIÊNG khi nối nhiều VPN cùng lúc.
+QString adapterNameForProfile(const QString& profileName);
+/// GUID ổn định theo tên adapter (UUID v5) - Windows giữ cùng một hồ sơ mạng (NLA) cho cùng một hồ sơ VPN; tên mặc định dùng GUID cố định cũ.
+QUuid adapterGuidForName(const QString& name);
 
 /// Tách "host[:port]" của hồ sơ (FortiClient lưu "1.2.3.4:10443", GlobalProtect lưu "vpn.cty.vn") - bỏ
 /// tiền tố https://, đường dẫn phía sau. false nếu host rỗng/có ký tự không hợp lệ hoặc cổng sai.

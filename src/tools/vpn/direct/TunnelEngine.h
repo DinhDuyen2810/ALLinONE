@@ -44,6 +44,7 @@ public:
         QString password;
         QString realm;               ///< realm FortiGate (thường rỗng)
         QString psk;                 ///< khóa chia sẻ trước (chỉ FortiGate IPsec/IKEv1)
+        QString adapterName;         ///< tên adapter ảo; RỖNG = "OneForAll VPN". Nối nhiều VPN cùng lúc: mỗi hồ sơ một tên riêng (DirectVpn::adapterNameForProfile)
         QMap<QString, QString> pins; ///< "host:port" -> SHA-256 (hex thường) của chứng chỉ người dùng đã chấp nhận
         bool plainForTest{false};    ///< CHỈ test: HTTP/TCP trần thay TLS (máy chủ giả trên 127.0.0.1)
         bool noAdapterForTest{false};///< CHỈ test: không tạo adapter/không đổi tuyến - gói đi qua tín hiệu test
@@ -58,6 +59,8 @@ public:
     void provideOtp(const QString& code);
     /// Ngắt (an toàn gọi nhiều lần) - finished() phát khi đã gỡ xong.
     void stop(const QString& reason);
+    /// Đổi metric (ưu tiên) các tuyến của VPN này - khi nhiều VPN cùng khai một mạng đích. Chỉ khi đã lên (Up) và có adapter thật.
+    void setRouteMetrics(const QList<RouteMetric>& items);
     bool isRunning() const { return m_phase != Phase::Idle && m_phase != Phase::Done; }
     bool isUp() const { return m_phase == Phase::Up; }
 
@@ -68,6 +71,8 @@ signals:
     void status(QString text);
     void otpRequired(QString prompt, bool pushAvailable);
     void certificateUntrusted(QString hostPort, QString sha256, QString subject, QString issuer);
+    /// Phát NGAY TRƯỚC connected(): các tuyến VPN này đặt lên adapter (xem NetConfigurator::plannedRoutes) - để ứng dụng phát hiện route trùng giữa các VPN.
+    void routesReady(QList<IpRoute> routes);
     void connected(QString summary);
     void finished(bool wasConnected, QString message);
     void logMessage(QString text);
@@ -124,6 +129,7 @@ private:
     void writeTunnel(const QByteArray& data);
     void onTick();
 
+    QString adapterName() const;
     void fail(const QString& message);
     void teardown(const QString& message);
     void finishNow(const QString& message);

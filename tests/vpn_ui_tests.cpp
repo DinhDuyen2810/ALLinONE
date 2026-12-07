@@ -20,12 +20,14 @@
 #include "core/AppPaths.h"
 
 #include "tools/vpn/AddVpnProfileDialog.h"
+#include "tools/vpn/RouteConflictsTab.h"
 #include "tools/vpn/ThirdPartyVpnTab.h"
 #include "tools/vpn/VpnControlWindow.h"
 #include "tools/vpn/VpnGateTab.h"
 #include "tools/vpn/VpnTab.h"
 #include "tools/vpn/engine/DirectProfileStore.h"
 #include "tools/vpn/engine/VpnController.h"
+#include "tools/vpn/engine/VpnRouteConflicts.h"
 
 static int g_fail = 0, g_pass = 0;
 #define CHECK(cond)                                                            \
@@ -234,6 +236,153 @@ int main(int argc, char** argv)
                 }
         }
         CHECK(DirectProfileStore::remove(DirectProtocol::GlobalProtect, "Test GP tu them"));
+    }
+
+    // ---- v1.35.0: NỐI NHIỀU VPN CÙNG LÚC + tab "Route trùng" (phiên giả - KHÔNG nối VPN thật, không tạo adapter, không UAC) ----
+    {
+        QString addErr;
+        CHECK(DirectProfileStore::add({"Test Multi A", "multi-a.test.example", DirectProtocol::GlobalProtect}, &addErr));
+        CHECK(DirectProfileStore::add({"Test Multi B", "multi-b.test.example", DirectProtocol::FortinetSsl}, &addErr));
+        VpnControlWindow win3;
+        win3.setAttribute(Qt::WA_DontShowOnScreen, true);
+        win3.show();
+        app.processEvents();
+        auto* tabs3 = win3.findChild<QTabWidget*>();
+        auto* third = win3.findChild<ThirdPartyVpnTab*>();
+        auto* routeTab = win3.findChild<RouteConflictsTab*>();
+        auto* model = win3.findChild<RouteConflictModel*>();
+        CHECK(tabs3 && third && routeTab && model);
+        if (tabs3 && third && routeTab && model)
+        {
+            const int routeIdx = tabs3->indexOf(routeTab);
+            CHECK(routeIdx >= 0 && tabs3->tabText(routeIdx).contains("Route trùng") && routeIdx > tabs3->indexOf(third));
+            auto* dupTable = routeTab->findChild<QTableWidget*>("routeDupTable");
+            auto* uniTable = routeTab->findChild<QTableWidget*>("routeUniqueTable");
+            auto* summary = routeTab->findChild<QLabel*>("routeSummaryLabel");
+            auto* hint = routeTab->findChild<QLabel*>("routeDupHint");
+            auto* resetBtn = routeTab->findChild<QPushButton*>("routeResetButton");
+            CHECK(dupTable && uniTable && summary && hint && resetBtn);
+            if (dupTable && uniTable && summary && hint && resetBtn)
+            {
+                // Chưa có VPN nào: báo rõ, không có hàng nào
+                CHECK(routeTab->duplicateRowCount() == 0 && routeTab->uniqueRowCount() == 0 && !hint->isHidden() && hint->text().contains("Chưa có VPN") &&
+                      summary->text().contains("0 VPN đang kết nối") && !resetBtn->isEnabled());
+
+                const auto tpA = DirectProfileStore::toThirdParty(DirectVpnProfile{"Test Multi A", "multi-a.test.example", DirectProtocol::GlobalProtect});
+                const auto tpB = DirectProfileStore::toThirdParty(DirectVpnProfile{"Test Multi B", "multi-b.test.example", DirectProtocol::FortinetSsl});
+                const QString keyA = tpA.clientName + "|" + tpA.name, keyB = tpB.clientName + "|" + tpB.name;
+                auto* table = third->findChild<QTableWidget*>();
+                CHECK(table != nullptr && table->columnCount() == 5 && table->horizontalHeaderItem(4)->text() == "Trạng thái");
+                auto rowOf = [&](const QString& name) {
+                    for (int r = 0; table && r < table->rowCount(); ++r)
+                        if (table->item(r, 1) && table->item(r, 1)->text() == name)
+                            return r;
+                    return -1;
+                };
+                auto buttonByText = [&](const QString& part) -> QPushButton* {
+                    for (QPushButton* b : third->findChildren<QPushButton*>())
+                        if (b->text().contains(part))
+                            return b;
+                    return nullptr;
+                };
+                CHECK(rowOf("Test Multi A") >= 0 && rowOf("Test Multi B") >= 0);
+                CHECK(table && table->item(rowOf("Test Multi A"), 4)->text().isEmpty()); // chưa nối: cột trạng thái trống
+
+                // Hai phiên cùng lúc: A đã nối, B đang nối
+                third->addFakeSessionForTest(keyA, "Test Multi A", true);
+                third->addFakeSessionForTest(keyB, "Test Multi B", false);
+                app.processEvents();
+                CHECK(third->activeSessionCount() == 2 && third->isDirectActive());
+                const int rA = rowOf("Test Multi A"), rB = rowOf("Test Multi B");
+                CHECK(table && table->item(rA, 4)->text() == "● Đã kết nối" && table->item(rB, 4)->text() == "⏳ Đang nối...");
+                CHECK(table && table->item(rA, 4)->toolTip().contains("OneForAll - Test Multi A")); // mỗi VPN một adapter RIÊNG, tên theo hồ sơ
+                third->addFakeSessionForTest(keyA, "Test Multi A", true); // cùng hồ sơ nối lần hai: bị bỏ qua
+                CHECK(third->activeSessionCount() == 2);
+                // Nút theo từng dòng: chọn dòng đã nối -> "Ngắt VPN này" + "Ngắt tất cả"; chọn dòng chưa nối -> "Kết nối trực tiếp"
+                table->selectRow(rA);
+                app.processEvents();
+                QPushButton* stopOne = buttonByText("Ngắt VPN này");
+                QPushButton* stopAll = buttonByText("Ngắt tất cả");
+                QPushButton* connectBtn = buttonByText("Kết nối trực tiếp");
+                CHECK(stopOne && stopAll && connectBtn && !stopOne->isHidden() && !stopAll->isHidden() && connectBtn->isHidden());
+                CHECK(!buttonByText("Quét lại")->isHidden() && buttonByText("Quét lại")->isEnabled()); // quét lại được cả khi đang nối
+
+                // Tuyến của hai VPN: một route trùng + hai route không trùng (kèm chồng lấn)
+                auto R = [](const char* s2) {
+                    IpRoute r;
+                    DirectVpn::parseRoute(QString::fromLatin1(s2), &r);
+                    return r;
+                };
+                model->setRoutes(keyA, {R("10.0.0.0/8"), R("172.16.6.0/24")});
+                model->setRoutes(keyB, {R("172.16.6.0/24"), R("192.168.60.0/24"), R("10.5.0.0/16")});
+                app.processEvents(); // bảng dựng lại ở vòng sự kiện kế tiếp
+                CHECK(routeTab->duplicateRowCount() == 1 && routeTab->uniqueRowCount() == 3 && hint->isHidden());
+                CHECK(tabs3->tabText(routeIdx).contains("Route trùng (1)") && tabs3->tabText(routeIdx).startsWith("⚠"));
+                CHECK(summary->text().contains("2 VPN đang kết nối") && summary->text().contains("1 route trùng") && summary->text().contains("3 route không trùng"));
+                CHECK(dupTable->columnCount() == 4 && dupTable->horizontalHeaderItem(0)->text() == "Mạng đích" &&
+                      dupTable->horizontalHeaderItem(1)->text() == "Test Multi A" && dupTable->horizontalHeaderItem(2)->text() == "Test Multi B" &&
+                      dupTable->horizontalHeaderItem(3)->text() == "Đang dùng");
+                CHECK(dupTable->item(0, 0)->text() == "172.16.6.0/24");
+                auto checkAt = [&](int row, int col) -> QCheckBox* {
+                    QWidget* w = dupTable->cellWidget(row, col);
+                    return w ? w->findChild<QCheckBox*>("routeCheck") : nullptr;
+                };
+                QCheckBox* cbA = checkAt(0, 1);
+                QCheckBox* cbB = checkAt(0, 2);
+                CHECK(cbA && cbB && cbA->isChecked() && !cbB->isChecked());                  // mặc định: VPN nối trước (A)
+                CHECK(dupTable->item(0, 3)->text().contains("Test Multi A") && dupTable->item(0, 3)->text().contains("mặc định"));
+                // Bảng dưới: route không trùng, theo thứ tự nối; ghi chú chồng lấn (route dài hơn thắng)
+                CHECK(uniTable->item(0, 0)->text() == "10.0.0.0/8" && uniTable->item(0, 1)->text() == "Test Multi A");
+                CHECK(uniTable->item(0, 2)->text().contains("10.5.0.0/16 của Test Multi B") && uniTable->item(0, 2)->text().contains("dài hơn"));
+                bool noteIn = false;
+                for (int r = 0; r < uniTable->rowCount(); ++r)
+                    if (uniTable->item(r, 0)->text() == "10.5.0.0/16")
+                        noteIn = uniTable->item(r, 2)->text().contains("nằm trong 10.0.0.0/8 của Test Multi A");
+                CHECK(noteIn);
+
+                // Tích VPN B: B được chọn, A bỏ tích (ô tích hoạt động như nút radio)
+                if (cbA && cbB)
+                {
+                    cbB->setChecked(true);
+                    app.processEvents();
+                    cbA = checkAt(0, 1);
+                    cbB = checkAt(0, 2);
+                    CHECK(model->preferredFor(R("172.16.6.0/24")) == keyB && cbB->isChecked() && !cbA->isChecked());
+                    CHECK(dupTable->item(0, 3)->text().contains("Test Multi B") && dupTable->item(0, 3)->text().contains("bạn chọn") && resetBtn->isEnabled());
+                    // Bỏ tích VPN đang chọn: không cho (luôn phải có đúng một VPN được chọn cho mỗi route trùng)
+                    cbB->setChecked(false);
+                    app.processEvents();
+                    cbB = checkAt(0, 2);
+                    CHECK(cbB->isChecked() && model->preferredFor(R("172.16.6.0/24")) == keyB);
+                    // Về mặc định
+                    resetBtn->click();
+                    app.processEvents();
+                    cbA = checkAt(0, 1);
+                    cbB = checkAt(0, 2);
+                    CHECK(cbA->isChecked() && !cbB->isChecked() && !resetBtn->isEnabled() && model->preferredFor(R("172.16.6.0/24")) == keyA);
+                }
+                // Hai VPN không còn trùng sau khi ngắt A: bảng trống, gợi ý đổi, tiêu đề tab hết cảnh báo
+                third->removeFakeSessionForTest(keyA);
+                app.processEvents();
+                CHECK(third->activeSessionCount() == 1 && routeTab->duplicateRowCount() == 0 && !hint->isHidden() && hint->text().contains("Mới có một VPN"));
+                CHECK(!tabs3->tabText(routeIdx).startsWith("⚠") && tabs3->tabText(routeIdx).contains("Route trùng") && routeTab->uniqueRowCount() == 3);
+                // Ngắt tất cả (phiên giả bị gỡ ngay)
+                third->addFakeSessionForTest(keyA, "Test Multi A", true);
+                app.processEvents();
+                table->selectRow(rowOf("Test Multi A"));
+                app.processEvents();
+                QPushButton* stopAll2 = buttonByText("Ngắt tất cả");
+                CHECK(stopAll2 && !stopAll2->isHidden());
+                if (stopAll2)
+                    stopAll2->click();
+                app.processEvents();
+                CHECK(third->activeSessionCount() == 0 && !third->isDirectActive() && routeTab->uniqueRowCount() == 0 && !hint->isHidden() &&
+                      hint->text().contains("Chưa có VPN"));
+                CHECK(table->item(rowOf("Test Multi A"), 4)->text().isEmpty());
+            }
+        }
+        CHECK(DirectProfileStore::remove(DirectProtocol::GlobalProtect, "Test Multi A"));
+        CHECK(DirectProfileStore::remove(DirectProtocol::FortinetSsl, "Test Multi B"));
     }
 
     // Chỉ đọc, an toàn - liệt kê kết nối VPN Windows THẬT trên máy build (có thể rỗng nếu chưa khai

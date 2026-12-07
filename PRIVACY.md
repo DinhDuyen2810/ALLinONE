@@ -40,7 +40,9 @@ này - muốn xóa sạch dữ liệu, tự xóa thư mục đó.
   trong một tiến trình phụ của chính ứng dụng với quyền Administrator (hộp thoại UAC) để tạo adapter mạng ảo wintun
   và đặt tuyến/DNS; nó nhận việc qua kênh nội bộ có mã một lần (mật khẩu không nằm trên dòng lệnh) và tự gỡ tuyến,
   xóa adapter, thoát khi bạn ngắt hoặc khi ứng dụng đóng. Khi kết nối, lưu lượng theo tuyến máy chủ cấp (toàn bộ hoặc
-  chỉ mạng nội bộ cơ quan) đi qua máy chủ VPN của cơ quan bạn - như khi dùng FortiClient/GlobalProtect.
+  chỉ mạng nội bộ cơ quan) đi qua máy chủ VPN của cơ quan bạn - như khi dùng FortiClient/GlobalProtect. Từ 1.35.0 nối được NHIỀU VPN
+  cùng lúc (mỗi VPN một tiến trình phụ + một adapter ảo tên "OneForAll - <tên hồ sơ>"); lựa chọn "VPN ưu tiên" cho các route trùng
+  được lưu cục bộ (`profiles\vpn_route_prefs.json`: mạng đích -> tên hồ sơ, không có tài khoản/mật khẩu) và không gửi đi đâu.
 - **Connect Together**: danh sách thiết bị đã ghép đôi + khóa dài hạn của từng cặp máy
   (`profiles\connect_peers.json`, khóa được bảo vệ bằng Windows DPAPI theo tài khoản của bạn), định danh máy
   bạn tự sinh ngẫu nhiên (`profiles\connect_identity.json`, không gắn với danh tính thật). Khi đang kết nối,

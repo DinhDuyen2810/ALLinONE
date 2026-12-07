@@ -7,8 +7,10 @@
 #include "direct/WintunAdapter.h"
 #include "engine/DirectProfileStore.h"
 #include "engine/ThirdPartyVpnScanner.h"
+#include "engine/VpnRouteConflicts.h"
 
 #include <QCheckBox>
+#include <QColor>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFile>
@@ -26,6 +28,8 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
+
+#include <utility>
 
 namespace
 {
@@ -72,26 +76,128 @@ QString prettyFingerprint(const QString& hex)
 
 ThirdPartyVpnTab::ThirdPartyVpnTab(QWidget* parent)
     : QWidget(parent)
-    , m_session(new DirectVpnSession(this))
 {
     buildUi();
+    reload();
+}
 
-    connect(m_session, &DirectVpnSession::statusChanged, this, [this](const QString& s) { m_directLabel->setText("⏳ " + s); });
-    connect(m_session, &DirectVpnSession::otpRequested, this, [this](const QString& prompt, bool push) {
+ThirdPartyVpnTab::~ThirdPartyVpnTab()
+{
+    shutdownDirect(5000);
+}
+
+void ThirdPartyVpnTab::setRouteModel(RouteConflictModel* model)
+{
+    if (m_routeModel == model)
+        return;
+    m_routeModel = model;
+    if (!m_routeModel)
+        return;
+    // Mô hình đổi ưu tiên route trùng -> chuyển metric mới xuống ĐÚNG phiên (tiến trình phụ của VPN đó đổi metric tuyến).
+    connect(m_routeModel, &RouteConflictModel::metricsChanged, this, [this](const QString& id, const QList<RouteMetric>& items) {
+        Active* a = m_active.value(id);
+        if (a && a->session)
+            a->session->setRouteMetrics(items);
+    });
+}
+
+bool ThirdPartyVpnTab::isDirectActive() const
+{
+    return !m_active.isEmpty();
+}
+
+void ThirdPartyVpnTab::shutdownDirect(int waitMs)
+{
+    // Báo CẢ HAI/NHIỀU tiến trình phụ thoát trước rồi mới chờ từng cái: chúng gỡ tuyến + xóa adapter SONG SONG.
+    for (Active* a : std::as_const(m_active))
+        if (a->session)
+            a->session->requestQuit();
+    for (Active* a : std::as_const(m_active))
+        if (a->session)
+            a->session->shutdown(waitMs);
+    const QStringList keys = m_active.keys();
+    for (const QString& k : keys)
+        finishActive(k);
+}
+
+void ThirdPartyVpnTab::clearPending(Active* a)
+{
+    if (!a)
+        return;
+    a->pendingSave = false;
+    a->pendingUser.clear();
+    a->pendingPass.fill(QChar(0));
+    a->pendingPass.clear();
+    a->pendingPsk.fill(QChar(0));
+    a->pendingPsk.clear();
+}
+
+void ThirdPartyVpnTab::finishActive(const QString& key)
+{
+    Active* a = m_active.take(key);
+    if (!a)
+        return;
+    clearPending(a);
+    if (m_routeModel)
+        m_routeModel->removeSession(key); // các route của VPN này biến mất; VPN còn lại được trả metric ưu tiên nếu hết trùng
+    if (a->session)
+        a->session->deleteLater();
+    delete a;
+}
+
+QString ThirdPartyVpnTab::uniqueAdapterName(const QString& profileName) const
+{
+    const QString base = DirectVpn::adapterNameForProfile(profileName);
+    QString candidate = base;
+    for (int n = 2; n < 100; ++n)
+    {
+        bool taken = false;
+        for (const Active* a : m_active)
+            taken = taken || a->adapterName.compare(candidate, Qt::CaseInsensitive) == 0;
+        if (!taken)
+            break;
+        candidate = DirectVpn::sanitizeAdapterName(base.left(54) + QStringLiteral(" (%1)").arg(n));
+    }
+    return candidate;
+}
+
+QString ThirdPartyVpnTab::stateText(const QString& key) const
+{
+    const Active* a = m_active.value(key);
+    if (!a)
+        return {};
+    return a->connected ? QStringLiteral("● Đã kết nối") : QStringLiteral("⏳ Đang nối...");
+}
+
+void ThirdPartyVpnTab::wireSession(Active* a)
+{
+    DirectVpnSession* s = a->session;
+    const QString key = a->key;
+    connect(s, &DirectVpnSession::statusChanged, this, [this, key](const QString& text) {
+        if (const Active* act = m_active.value(key))
+            m_directLabel->setText(QStringLiteral("⏳ %1: %2").arg(act->name, text));
+    });
+    connect(s, &DirectVpnSession::otpRequested, this, [this, key](const QString& prompt, bool push) {
+        const Active* act = m_active.value(key);
+        if (!act)
+            return;
         bool ok = false;
         QString text = prompt.isEmpty() ? QStringLiteral("Nhập mã xác thực 2 lớp (OTP):") : prompt;
         if (push)
             text += QStringLiteral("\n\n(Để TRỐNG rồi bấm OK để nhận thông báo đẩy FortiToken trên điện thoại.)");
-        const QString code = QInputDialog::getText(this, QStringLiteral("Mã xác thực (OTP)"), text, QLineEdit::Normal, QString(), &ok);
+        const QString code = QInputDialog::getText(this, QStringLiteral("Mã xác thực (OTP) - %1").arg(act->name), text, QLineEdit::Normal, QString(), &ok);
+        Active* now = m_active.value(key); // hộp thoại chạy vòng sự kiện riêng: phiên có thể đã kết thúc trong lúc chờ
+        if (!now || !now->session)
+            return;
         if (!ok)
         {
-            m_session->disconnectVpn();
+            now->session->disconnectVpn();
             return;
         }
-        m_session->sendOtp(code.trimmed());
+        now->session->sendOtp(code.trimmed());
     });
-    connect(m_session, &DirectVpnSession::certificateUntrusted, this,
-            [this](const QString& hostPort, const QString& sha256, const QString& subject, const QString& issuer) {
+    connect(s, &DirectVpnSession::certificateUntrusted, this,
+            [this, key](const QString& hostPort, const QString& sha256, const QString& subject, const QString& issuer) {
                 const auto ans = QMessageBox::warning(
                     this, QStringLiteral("Chứng chỉ máy chủ chưa được tin cậy"),
                     QStringLiteral("Windows không xác thực được chứng chỉ của máy chủ VPN %1 (thường gặp khi FortiGate dùng "
@@ -101,65 +207,86 @@ ThirdPartyVpnTab::ThirdPartyVpnTab(QWidget* parent)
                                    "vân tay FortiClient từng hiện). Tin cậy chứng chỉ này và tiếp tục kết nối?")
                         .arg(hostPort, subject, issuer, prettyFingerprint(sha256)),
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+                Active* now = m_active.value(key);
+                if (!now || !now->session)
+                    return;
                 if (ans == QMessageBox::Yes)
-                    m_session->trustAndRetry(hostPort, sha256);
+                    now->session->trustAndRetry(hostPort, sha256);
                 else
-                    m_session->disconnectVpn();
+                    now->session->disconnectVpn();
             });
-    connect(m_session, &DirectVpnSession::connected, this, [this](const QString& summary) {
+    connect(s, &DirectVpnSession::routesReported, this, [this, key](const QList<IpRoute>& routes) {
+        if (m_routeModel && m_active.contains(key))
+            m_routeModel->setRoutes(key, routes);
+    });
+    connect(s, &DirectVpnSession::connected, this, [this, key](const QString& summary) {
+        Active* act = m_active.value(key);
+        if (!act)
+            return;
+        act->connected = true;
         QString saved;
-        if (m_pendingSave)
+        if (act->pendingSave)
         {
             // Chỉ lưu SAU khi đăng nhập thành công - không bao giờ lưu một mật khẩu sai.
             QString err;
-            bool ok = CredentialStore::save(m_activeServer, m_pendingUser, m_pendingPass, &err);
-            if (ok && m_activeIsIpsec && !m_pendingPsk.isEmpty())
-                ok = CredentialStore::save(m_activeServer + QStringLiteral("|psk"), QStringLiteral("psk"), m_pendingPsk, &err);
-            saved = ok ? QStringLiteral(" · đã lưu tài khoản (lần sau chỉ cần bấm Kết nối)")
-                       : QStringLiteral(" · ⚠ ") + err;
+            bool ok = CredentialStore::save(act->server, act->pendingUser, act->pendingPass, &err);
+            if (ok && act->ipsec && !act->pendingPsk.isEmpty())
+                ok = CredentialStore::save(act->server + QStringLiteral("|psk"), QStringLiteral("psk"), act->pendingPsk, &err);
+            saved = ok ? QStringLiteral(" · đã lưu tài khoản (lần sau chỉ cần bấm Kết nối)") : QStringLiteral(" · ⚠ ") + err;
         }
-        clearPendingCredentials();
-        m_directLabel->setText(QStringLiteral("✓ Đã kết nối trực tiếp \"%1\" - %2%3").arg(m_activeName, summary, saved));
+        clearPending(act);
+        QString dup;
+        if (m_routeModel)
+        {
+            const int n = m_routeModel->conflictCountFor(key);
+            if (n > 0)
+                dup = QStringLiteral(" · ⚠ %1 route trùng với VPN khác - mở tab \"Route trùng\" để chọn VPN ưu tiên (mặc định: VPN nối trước)").arg(n);
+        }
+        m_directLabel->setText(QStringLiteral("✓ Đã kết nối trực tiếp \"%1\" - %2%3%4").arg(act->name, summary, saved, dup));
         reload();
     });
-    connect(m_session, &DirectVpnSession::ended, this, [this](bool wasConnected, const QString& message) {
+    connect(s, &DirectVpnSession::ended, this, [this, key](bool wasConnected, const QString& message) {
+        Active* act = m_active.value(key);
+        if (!act)
+            return;
+        const QString name = act->name;
         QString extra;
         // Tài khoản đã lưu bị máy chủ từ chối (đổi mật khẩu, khóa tài khoản...) -> xóa để lần sau hỏi lại.
         const bool badCredentials = message.contains(QStringLiteral("Sai tên đăng nhập")) ||
                                     message.contains(QStringLiteral("bị từ chối")) ||
                                     message.contains(QStringLiteral("không có quyền"));
-        if (!wasConnected && m_usingSaved && badCredentials)
+        if (!wasConnected && act->usingSaved && badCredentials)
         {
-            CredentialStore::remove(m_activeServer);
+            CredentialStore::remove(act->server);
             extra = QStringLiteral(" Đã xóa tài khoản đã lưu - lần sau sẽ hỏi lại.");
         }
-        clearPendingCredentials();
-        m_directLabel->setText(wasConnected ? QStringLiteral("Đã ngắt kết nối \"%1\". %2").arg(m_activeName, message)
-                                            : QStringLiteral("⚠ Không kết nối được \"%1\": %2%3").arg(m_activeName, message, extra));
-        m_activeName.clear();
-        m_activeServer.clear();
-        m_usingSaved = false;
-        m_activeIsIpsec = false;
+        m_directLabel->setText(wasConnected ? QStringLiteral("Đã ngắt kết nối \"%1\". %2").arg(name, message)
+                                            : QStringLiteral("⚠ Không kết nối được \"%1\": %2%3").arg(name, message, extra));
+        finishActive(key);
         reload();
     });
+}
 
+void ThirdPartyVpnTab::addFakeSessionForTest(const QString& profileKey, const QString& displayName, bool connected)
+{
+    if (m_active.contains(profileKey))
+        return;
+    auto* a = new Active;
+    a->key = profileKey;
+    a->name = displayName;
+    a->connected = connected;
+    a->fake = true;
+    a->adapterName = uniqueAdapterName(displayName);
+    m_active.insert(profileKey, a);
+    if (m_routeModel)
+        m_routeModel->addSession(profileKey, displayName);
     reload();
 }
 
-ThirdPartyVpnTab::~ThirdPartyVpnTab()
+void ThirdPartyVpnTab::removeFakeSessionForTest(const QString& profileKey)
 {
-    shutdownDirect(5000);
-}
-
-bool ThirdPartyVpnTab::isDirectActive() const
-{
-    return m_session && m_session->isActive();
-}
-
-void ThirdPartyVpnTab::shutdownDirect(int waitMs)
-{
-    if (m_session)
-        m_session->shutdown(waitMs);
+    finishActive(profileKey);
+    reload();
 }
 
 void ThirdPartyVpnTab::buildUi()
@@ -172,8 +299,9 @@ void ThirdPartyVpnTab::buildUi()
         "Các kết nối VPN đã cấu hình sẵn trên máy (FortiClient, GlobalProtect, OpenVPN, Cisco) và các hồ sơ bạn TỰ THÊM ở tab "
         "\"VPN hệ thống\" (nút \"Thêm hồ sơ\" → chế độ GlobalProtect/FortiClient). Hồ sơ FortiClient "
         "SSL-VPN, FortiClient IPsec và GlobalProtect KẾT NỐI TRỰC TIẾP được ngay tại đây bằng tài khoản cơ quan (có thể lưu tài khoản - mã "
-        "hóa bởi Windows - để lần sau chỉ bấm Kết nối; cần bấm Yes ở hộp thoại Administrator). Hồ sơ khác: bấm \"Mở "
-        "phần mềm\". Ứng dụng không đọc mật khẩu đã lưu của các phần mềm đó.",
+        "hóa bởi Windows - để lần sau chỉ bấm Kết nối; cần bấm Yes ở hộp thoại Administrator). Có thể NỐI NHIỀU VPN CÙNG LÚC: chọn từng "
+        "hồ sơ rồi bấm Kết nối (mỗi VPN một adapter riêng); nếu hai VPN khai trùng mạng đích, xem/chọn VPN ưu tiên ở tab \"Route trùng\". "
+        "Hồ sơ khác: bấm \"Mở phần mềm\". Ứng dụng không đọc mật khẩu đã lưu của các phần mềm đó.",
         this);
     hint->setWordWrap(true);
     hint->setStyleSheet(VpnUi::bannerStyle("info"));
@@ -190,15 +318,24 @@ void ThirdPartyVpnTab::buildUi()
     m_directBtn = new QPushButton("🔌 Kết nối trực tiếp", this);
     m_directBtn->setStyleSheet(VpnUi::primaryButtonStyle());
     m_directBtn->setCursor(Qt::PointingHandCursor);
+    m_directBtn->setToolTip("Nối VPN của hồ sơ đang chọn. Các VPN khác đang nối vẫn giữ nguyên - nối được nhiều VPN cùng lúc.");
     connect(m_directBtn, &QPushButton::clicked, this, &ThirdPartyVpnTab::onDirectConnectClicked);
     topRow->addWidget(m_directBtn);
 
-    m_directStopBtn = new QPushButton("⛔ Ngắt kết nối", this);
+    m_directStopBtn = new QPushButton("⛔ Ngắt VPN này", this);
     m_directStopBtn->setStyleSheet(VpnUi::dangerButtonStyle());
     m_directStopBtn->setCursor(Qt::PointingHandCursor);
     m_directStopBtn->setVisible(false);
     connect(m_directStopBtn, &QPushButton::clicked, this, &ThirdPartyVpnTab::onDirectDisconnectClicked);
     topRow->addWidget(m_directStopBtn);
+
+    m_stopAllBtn = new QPushButton("⛔ Ngắt tất cả", this);
+    m_stopAllBtn->setStyleSheet(VpnUi::dangerButtonStyle());
+    m_stopAllBtn->setCursor(Qt::PointingHandCursor);
+    m_stopAllBtn->setToolTip("Ngắt mọi VPN trực tiếp đang nối.");
+    m_stopAllBtn->setVisible(false);
+    connect(m_stopAllBtn, &QPushButton::clicked, this, &ThirdPartyVpnTab::onDisconnectAllClicked);
+    topRow->addWidget(m_stopAllBtn);
 
     m_forgetBtn = new QPushButton("🔑 Quên mật khẩu đã lưu", this);
     m_forgetBtn->setStyleSheet(VpnUi::buttonStyle());
@@ -223,8 +360,8 @@ void ThirdPartyVpnTab::buildUi()
     topRow->addWidget(m_openBtn);
     root->addLayout(topRow);
 
-    m_table = new QTableWidget(0, 4, this);
-    m_table->setHorizontalHeaderLabels({"Phần mềm", "Tên hồ sơ", "Máy chủ / Portal", "Kết nối trực tiếp"});
+    m_table = new QTableWidget(0, 5, this);
+    m_table->setHorizontalHeaderLabels({"Phần mềm", "Tên hồ sơ", "Máy chủ / Portal", "Kết nối trực tiếp", "Trạng thái"});
     m_table->setStyleSheet(VpnUi::tableStyle());
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -234,6 +371,7 @@ void ThirdPartyVpnTab::buildUi()
     m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     m_table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     m_table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    m_table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, &ThirdPartyVpnTab::onRowSelectionChanged);
     root->addWidget(m_table, 1);
 
@@ -250,9 +388,9 @@ void ThirdPartyVpnTab::buildUi()
 
 void ThirdPartyVpnTab::reload()
 {
-    // Giữ dòng đang chọn qua lần quét lại (vd sau khi kết nối/ngắt để cập nhật cột "đã lưu TK").
+    // Giữ dòng đang chọn qua lần quét lại (vd sau khi kết nối/ngắt để cập nhật cột "đã lưu TK" và "Trạng thái").
     const ThirdPartyVpnProfile* before = selected();
-    const QString keepKey = before ? before->clientName + '|' + before->name : QString();
+    const QString keepKey = before ? keyOf(*before) : QString();
     m_profiles = ThirdPartyVpnScanner::scan();
     // Hồ sơ người dùng tự thêm (chế độ GlobalProtect/FortiClient của hộp thoại "Thêm hồ sơ VPN") nằm cuối danh sách.
     for (const DirectVpnProfile& custom : DirectProfileStore::load())
@@ -278,6 +416,11 @@ void ThirdPartyVpnTab::reload()
             p.canConnectDirectly() ? QString()
                                    : QStringLiteral("Loại kết nối này (vd FortiClient IPsec, OpenVPN, Cisco) chưa hỗ trợ "
                                                     "kết nối trực tiếp - dùng \"Mở phần mềm\"."));
+        const QString key = keyOf(p);
+        const Active* act = m_active.value(key);
+        set(4, stateText(key), act ? QStringLiteral("Adapter ảo: %1").arg(act->adapterName) : QString());
+        if (act)
+            m_table->item(i, 4)->setForeground(QColor(act->connected ? "#1a7f37" : "#9a6700"));
     }
     if (m_profiles.isEmpty())
         m_statusLabel->setText("Không tìm thấy hồ sơ VPN nào từ FortiClient/GlobalProtect/OpenVPN/Cisco trên máy này. "
@@ -285,13 +428,13 @@ void ThirdPartyVpnTab::reload()
                                "GlobalProtect/FortiClient ở tab \"VPN hệ thống\" (nút \"Thêm hồ sơ\").");
     else
         m_statusLabel->setText(QString("Tìm thấy %1 hồ sơ. Chọn một dòng rồi bấm \"Kết nối trực tiếp\" (nếu hỗ trợ) hoặc "
-                                       "\"Mở phần mềm\".")
+                                       "\"Mở phần mềm\". Nối được nhiều VPN cùng lúc.")
                                    .arg(m_profiles.size()));
     if (!WintunAdapter::isAvailable())
         m_statusLabel->setText(m_statusLabel->text() +
                                QStringLiteral(" ⚠ Thiếu wintun\\wintun.dll trong thư mục cài đặt - chưa kết nối trực tiếp được."));
     for (int i = 0; i < m_profiles.size() && !keepKey.isEmpty(); ++i)
-        if (m_profiles[i].clientName + '|' + m_profiles[i].name == keepKey)
+        if (keyOf(m_profiles[i]) == keepKey)
         {
             m_table->selectRow(i);
             break;
@@ -313,16 +456,18 @@ const ThirdPartyVpnProfile* ThirdPartyVpnTab::selected() const
 void ThirdPartyVpnTab::updateButtons()
 {
     const ThirdPartyVpnProfile* p = selected();
-    const bool active = isDirectActive();
+    const bool profileActive = p != nullptr && isProfileActive(*p);
+    const int activeCount = static_cast<int>(m_active.size());
     m_openBtn->setEnabled(p != nullptr && p->canLaunch());
-    m_directBtn->setVisible(!active);
-    m_directBtn->setEnabled(!active && p != nullptr && p->canConnectDirectly() && WintunAdapter::isAvailable());
-    m_directStopBtn->setVisible(active);
-    m_refreshBtn->setEnabled(!active);
+    m_directBtn->setVisible(!profileActive);
+    m_directBtn->setEnabled(!profileActive && p != nullptr && p->canConnectDirectly() && WintunAdapter::isAvailable());
+    m_directStopBtn->setVisible(profileActive);
+    m_stopAllBtn->setVisible(activeCount >= 2 || (activeCount == 1 && !profileActive));
+    m_refreshBtn->setEnabled(true);
     m_forgetBtn->setVisible(p != nullptr && p->canConnectDirectly() && CredentialStore::has(p->server));
-    m_forgetBtn->setEnabled(!active);
+    m_forgetBtn->setEnabled(!profileActive);
     m_removeCustomBtn->setVisible(p != nullptr && p->custom);
-    m_removeCustomBtn->setEnabled(!active);
+    m_removeCustomBtn->setEnabled(!profileActive);
 }
 
 void ThirdPartyVpnTab::reloadAndSelect(const QString& name, int protocol)
@@ -340,7 +485,7 @@ void ThirdPartyVpnTab::reloadAndSelect(const QString& name, int protocol)
 void ThirdPartyVpnTab::onRemoveCustomClicked()
 {
     const ThirdPartyVpnProfile* p = selected();
-    if (!p || !p->custom || isDirectActive())
+    if (!p || !p->custom || isProfileActive(*p))
         return;
     const ThirdPartyVpnProfile profile = *p; // bản sao: danh sách sẽ được nạp lại
     if (QMessageBox::question(this, QStringLiteral("Xóa hồ sơ"),
@@ -449,20 +594,10 @@ bool ThirdPartyVpnTab::askCredentials(const ThirdPartyVpnProfile& p, QString* us
     return true;
 }
 
-void ThirdPartyVpnTab::clearPendingCredentials()
-{
-    m_pendingSave = false;
-    m_pendingUser.clear();
-    m_pendingPass.fill(QChar(0));
-    m_pendingPass.clear();
-    m_pendingPsk.fill(QChar(0));
-    m_pendingPsk.clear();
-}
-
 void ThirdPartyVpnTab::onForgetCredentialsClicked()
 {
     const ThirdPartyVpnProfile* p = selected();
-    if (!p || isDirectActive())
+    if (!p || isProfileActive(*p))
         return;
     CredentialStore::remove(p->server);
     if (p->direct == DirectProtocol::FortinetIpsec)
@@ -474,48 +609,65 @@ void ThirdPartyVpnTab::onForgetCredentialsClicked()
 void ThirdPartyVpnTab::onDirectConnectClicked()
 {
     const ThirdPartyVpnProfile* p = selected();
-    if (!p || !p->canConnectDirectly() || isDirectActive())
+    if (!p || !p->canConnectDirectly() || isProfileActive(*p))
         return;
     const ThirdPartyVpnProfile profile = *p; // bản sao: danh sách có thể được quét lại
+    const QString key = keyOf(profile);
     const bool ipsec = (profile.direct == DirectProtocol::FortinetIpsec);
     const QString pskKey = profile.server + QStringLiteral("|psk");
     QString user, pass, psk;
-    clearPendingCredentials();
     // Đã lưu tài khoản (Windows Credential Manager) -> nối luôn, không hỏi - theo yêu cầu người dùng.
     // Với IPsec còn cần PSK đã lưu; thiếu PSK thì vẫn phải hỏi.
-    m_usingSaved = CredentialStore::load(profile.server, &user, &pass);
+    bool usingSaved = CredentialStore::load(profile.server, &user, &pass);
     QString pskUser;
     const bool pskSaved = ipsec && CredentialStore::load(pskKey, &pskUser, &psk);
-    const bool canSkipPrompt = m_usingSaved && (!ipsec || pskSaved);
+    const bool canSkipPrompt = usingSaved && (!ipsec || pskSaved);
+    bool pendingSave = false;
     if (!canSkipPrompt)
     {
         bool save = false;
         if (!askCredentials(profile, &user, &pass, &psk, &save))
             return;
-        m_usingSaved = false;
-        if (save)
-        {
-            m_pendingSave = true;
-            m_pendingUser = user;
-            m_pendingPass = pass;
-            m_pendingPsk = psk;
-        }
+        usingSaved = false;
+        pendingSave = save;
     }
     rememberUser(profile.server, user);
-    m_activeName = profile.name;
-    m_activeServer = profile.server;
-    m_activeIsIpsec = ipsec;
+
+    auto* a = new Active;
+    a->key = key;
+    a->name = profile.name;
+    a->server = profile.server;
+    a->protocol = profile.direct;
+    a->ipsec = ipsec;
+    a->usingSaved = usingSaved;
+    a->adapterName = uniqueAdapterName(profile.name);
+    a->session = new DirectVpnSession(this);
+    if (pendingSave)
+    {
+        a->pendingSave = true;
+        a->pendingUser = user;
+        a->pendingPass = pass;
+        a->pendingPsk = psk;
+    }
+    m_active.insert(key, a);
+    wireSession(a);
+    if (m_routeModel)
+        m_routeModel->addSession(key, profile.name);
+
     DirectVpnSession::Request req;
     req.protocol = profile.direct;
     req.server = profile.server;
     req.username = user;
     req.password = pass;
     req.psk = psk;
+    req.adapterName = a->adapterName;
     pass.fill(QChar(0));
     psk.fill(QChar(0));
     m_directLabel->setText(QStringLiteral("⏳ Đang chuẩn bị kết nối \"%1\"%2...")
-                               .arg(profile.name, m_usingSaved ? QStringLiteral(" bằng tài khoản đã lưu") : QString()));
-    m_session->connectTo(req);
+                               .arg(profile.name, usingSaved ? QStringLiteral(" bằng tài khoản đã lưu") : QString()));
+    reload(); // hiện "Đang nối..." ở cột Trạng thái (connectTo có thể kết thúc ngay nếu bạn từ chối UAC - khi đó phiên đã bị gỡ)
+    if (DirectVpnSession* s = m_active.contains(key) ? m_active.value(key)->session : nullptr)
+        s->connectTo(req);
     req.password.fill(QChar(0));
     req.psk.fill(QChar(0));
     updateButtons();
@@ -523,6 +675,36 @@ void ThirdPartyVpnTab::onDirectConnectClicked()
 
 void ThirdPartyVpnTab::onDirectDisconnectClicked()
 {
-    m_directLabel->setText(QStringLiteral("⏳ Đang ngắt kết nối..."));
-    m_session->disconnectVpn();
+    const ThirdPartyVpnProfile* p = selected();
+    if (!p)
+        return;
+    const QString key = keyOf(*p);
+    Active* a = m_active.value(key);
+    if (!a)
+        return;
+    m_directLabel->setText(QStringLiteral("⏳ Đang ngắt kết nối \"%1\"...").arg(a->name));
+    if (a->session)
+        a->session->disconnectVpn();
+    else
+    {
+        finishActive(key); // phiên giả của test
+        reload();
+    }
+}
+
+void ThirdPartyVpnTab::onDisconnectAllClicked()
+{
+    m_directLabel->setText(QStringLiteral("⏳ Đang ngắt tất cả VPN..."));
+    const QStringList keys = m_active.keys();
+    for (const QString& k : keys)
+    {
+        Active* a = m_active.value(k);
+        if (!a)
+            continue;
+        if (a->session)
+            a->session->disconnectVpn();
+        else
+            finishActive(k);
+    }
+    reload();
 }

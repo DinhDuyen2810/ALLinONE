@@ -1,12 +1,15 @@
 #include "VpnControlWindow.h"
 
 #include "ConnectivityTab.h"
+#include "RouteConflictsTab.h"
 #include "ThirdPartyVpnTab.h"
 #include "VpnGateTab.h"
 #include "VpnTab.h"
 #include "WireGuardTab.h"
+#include "core/AppPaths.h"
 #include "core/IconHelper.h"
 #include "core/Logger.h"
+#include "engine/VpnRouteConflicts.h"
 #include "ui/widgets/ComboBoxStyle.h"
 
 #include <QCloseEvent>
@@ -102,6 +105,11 @@ void VpnControlWindow::buildUi()
     m_vpnTab = new VpnTab(this);
     m_wireGuardTab = new WireGuardTab(this);
     m_thirdPartyTab = new ThirdPartyVpnTab(this);
+    // Nhiều VPN trực tiếp cùng lúc: tab "VPN đã cài sẵn" báo tuyến của từng VPN vào mô hình; tab "Route trùng" hiển thị + cho chọn VPN ưu tiên.
+    m_routeModel = new RouteConflictModel(this);
+    m_routeModel->setStoreFile(AppPaths::profileFile(QStringLiteral("vpn_route_prefs.json")));
+    m_thirdPartyTab->setRouteModel(m_routeModel);
+    m_routeTab = new RouteConflictsTab(m_routeModel, this);
     // Tab đầu: "Đổi IP theo quốc gia" (máy chủ công cộng VPN Gate) - đúng trải nghiệm người dùng mong muốn
     // (chọn quốc gia rồi kết nối). Tab "Kiểm tra kết nối" lọc nhanh máy chủ còn sống. Hai tab sau dành cho
     // máy chủ người dùng tự khai báo/nhập cấu hình.
@@ -111,6 +119,13 @@ void VpnControlWindow::buildUi()
     m_tabs->addTab(m_wireGuardTab, "🔒  WireGuard");
     // VPN doanh nghiệp đã cài sẵn (FortiClient/GlobalProtect/OpenVPN/Cisco): phát hiện + mở client để kết nối.
     m_tabs->addTab(m_thirdPartyTab, "🏢  VPN đã cài sẵn");
+    m_tabs->addTab(m_routeTab, "🔀  Route trùng");
+    // Cảnh báo ngay trên tiêu đề tab khi có route trùng giữa các VPN đang nối.
+    connect(m_routeTab, &RouteConflictsTab::duplicateCountChanged, this, [this](int count) {
+        const int idx = m_tabs->indexOf(m_routeTab);
+        if (idx >= 0)
+            m_tabs->setTabText(idx, count > 0 ? QStringLiteral("⚠  Route trùng (%1)").arg(count) : QStringLiteral("🔀  Route trùng"));
+    });
     root->addWidget(m_tabs, 1);
 
     // Thêm hồ sơ chế độ GlobalProtect/FortiClient ở tab "VPN hệ thống" -> chuyển sang tab "VPN đã cài sẵn" và chọn hồ sơ đó.
