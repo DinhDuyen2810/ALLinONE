@@ -1,8 +1,12 @@
 #include "WintunAdapter.h"
 
+#include "SplitDns.h"
+#include "core/PowerShellRunner.h"
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QRegularExpression>
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -56,6 +60,47 @@ SOCKADDR_INET v4(quint32 hostOrder)
     a.Ipv4.sin_family = AF_INET;
     a.Ipv4.sin_addr.s_addr = htonl(hostOrder);
     return a;
+}
+
+/// Đặt danh sách máy chủ DNS (phân tách bằng dấu phẩy) của adapter; `servers` RỖNG = XÓA hết máy chủ DNS của adapter.
+/// `searchList` khác nullptr thì đặt luôn danh sách hậu tố tìm kiếm, nullptr thì không đụng tới.
+/// SetInterfaceDnsSettings (Windows 10 2004+) nạp ĐỘNG vì header MinGW chưa có. Trả false nếu hàm không có/lỗi.
+bool setAdapterDns(const NET_LUID& luid, const QString& servers, const QString* searchList)
+{
+    struct DnsSettings
+    {
+        ULONG Version;
+        ULONG64 Flags;
+        PWSTR Domain;
+        PWSTR NameServer;
+        PWSTR SearchList;
+        ULONG RegistrationEnabled;
+        ULONG RegisterAdapterName;
+        ULONG EnableLLMNR;
+        ULONG QueryAdapterName;
+        PWSTR ProfileNameServer;
+    };
+    using SetDnsFn = DWORD(WINAPI*)(GUID, const DnsSettings*);
+    HMODULE iphlp = GetModuleHandleW(L"iphlpapi.dll");
+    auto setDns = iphlp ? reinterpret_cast<SetDnsFn>(reinterpret_cast<void*>(GetProcAddress(iphlp, "SetInterfaceDnsSettings")))
+                        : nullptr;
+    GUID guid;
+    NET_LUID l = luid;
+    if (!setDns || ConvertInterfaceLuidToGuid(&l, &guid) != NO_ERROR)
+        return false;
+    std::wstring ws = servers.toStdWString();
+    std::wstring search = searchList ? searchList->toStdWString() : std::wstring();
+    DnsSettings s;
+    std::memset(&s, 0, sizeof(s));
+    s.Version = 1;                    // DNS_INTERFACE_SETTINGS_VERSION1
+    s.Flags = 0x0002;                 // DNS_SETTING_NAMESERVER
+    s.NameServer = ws.data();
+    if (searchList && !search.empty())
+    {
+        s.Flags |= 0x0004;            // DNS_SETTING_SEARCHLIST
+        s.SearchList = search.data();
+    }
+    return setDns(guid, &s) == NO_ERROR;
 }
 } // namespace
 
@@ -436,49 +481,76 @@ bool NetConfigurator::apply(quint64 adapterLuid, const TunnelConfig& cfg, quint3
             addRoute(adapterLuid, r, 0, 0, nullptr);
     }
 
-    // 4) DNS (SetInterfaceDnsSettings - Windows 10 2004+; nạp động vì header MinGW chưa có).
+    // 4) DNS. Lỗi DNS không chặn kết nối (vẫn truy cập được bằng IP). Với chia tuyến, TunnelEngine sẽ dò DNS này sau khi
+    //    đường hầm lên và gọi applySplitDns() nếu nó không phân giải được tên miền công cộng.
     if (!cfg.dns.isEmpty())
     {
-        struct DnsSettings
-        {
-            ULONG Version;
-            ULONG64 Flags;
-            PWSTR Domain;
-            PWSTR NameServer;
-            PWSTR SearchList;
-            ULONG RegistrationEnabled;
-            ULONG RegisterAdapterName;
-            ULONG EnableLLMNR;
-            ULONG QueryAdapterName;
-            PWSTR ProfileNameServer;
-        };
-        using SetDnsFn = DWORD(WINAPI*)(GUID, const DnsSettings*);
-        HMODULE iphlp = GetModuleHandleW(L"iphlpapi.dll");
-        auto setDns = iphlp ? reinterpret_cast<SetDnsFn>(reinterpret_cast<void*>(GetProcAddress(iphlp, "SetInterfaceDnsSettings")))
-                            : nullptr;
-        GUID guid;
-        if (setDns && ConvertInterfaceLuidToGuid(&luid, &guid) == NO_ERROR)
-        {
-            std::wstring servers = cfg.dns.join(',').toStdWString();
-            std::wstring search = cfg.dnsSuffix.join(',').toStdWString();
-            DnsSettings s;
-            std::memset(&s, 0, sizeof(s));
-            s.Version = 1;                    // DNS_INTERFACE_SETTINGS_VERSION1
-            s.Flags = 0x0002;                 // DNS_SETTING_NAMESERVER
-            s.NameServer = servers.data();
-            if (!search.empty())
-            {
-                s.Flags |= 0x0004;            // DNS_SETTING_SEARCHLIST
-                s.SearchList = search.data();
-            }
-            setDns(guid, &s);                 // lỗi DNS không chặn kết nối (vẫn truy cập được bằng IP)
-        }
+        const QString search = cfg.dnsSuffix.join(',');
+        setAdapterDns(luid, cfg.dns.join(','), &search);
     }
     return true;
 }
 
+bool NetConfigurator::applySplitDns(quint64 adapterLuid, const QString& adapterName, const TunnelConfig& cfg,
+                                    const QString& discoveredDomain, QString* note, QString* error)
+{
+    NET_LUID luid;
+    luid.Value = adapterLuid;
+    QStringList servers;
+    for (const QString& d : cfg.dns)
+    {
+        quint32 a = 0;
+        if (DirectVpn::parseIpv4(d, &a) && DirectVpn::isPrivateIpv4(a))
+            servers << d;
+    }
+    const QStringList ns = SplitDns::namespacesFor(cfg.dnsSuffix, discoveredDomain);
+
+    // 1) Luật NRPT TRƯỚC (để tên nội bộ không có khoảng trống), rồi mới gỡ DNS khỏi adapter.
+    bool nrptOk = false;
+    QString nrptErr;
+    if (!ns.isEmpty() && !servers.isEmpty())
+    {
+        const QString tag = SplitDns::ruleTag(adapterName);
+        bool ok = false;
+        PowerShellRunner::run(SplitDns::addRuleScript(tag, ns, servers), &ok, &nrptErr, 30000);
+        nrptOk = ok;
+        if (ok)
+            m_nrptTag = tag;
+    }
+
+    // 2) Gỡ DNS khỏi adapter: Internet dùng DNS của mạng gốc (Wi-Fi). Giữ nguyên danh sách hậu tố tìm kiếm.
+    const bool cleared = setAdapterDns(luid, QString(), nullptr);
+
+    const QString first = servers.isEmpty() ? QString() : servers.first();
+    if (!cleared && error)
+        *error = QStringLiteral("Không gỡ được DNS khỏi adapter VPN.");
+    if (nrptOk)
+    {
+        if (note)
+            *note = QStringLiteral("DNS %1 của VPN không phân giải được tên miền công cộng -> chỉ dùng cho miền nội bộ (%2); Internet dùng DNS của mạng gốc.")
+                        .arg(first, ns.filter(QRegularExpression(QStringLiteral("^\\."))).join(QStringLiteral(", ")));
+        return cleared;
+    }
+    if (note)
+        *note = (ns.isEmpty() || servers.isEmpty())
+                    ? QStringLiteral("DNS %1 của VPN không phân giải được tên miền công cộng và không xác định được miền nội bộ -> đã gỡ DNS khỏi adapter VPN: "
+                                     "Internet dùng DNS của mạng gốc; tên máy nội bộ cần gõ bằng địa chỉ IP.")
+                          .arg(first)
+                    : QStringLiteral("DNS %1 của VPN không phân giải được tên miền công cộng; không đặt được luật NRPT (%2) -> đã gỡ DNS khỏi adapter VPN: "
+                                     "Internet dùng DNS của mạng gốc; tên máy nội bộ cần gõ bằng địa chỉ IP.")
+                          .arg(first, nrptErr.trimmed());
+    return cleared;
+}
+
 void NetConfigurator::revert()
 {
+    if (!m_nrptTag.isEmpty())
+    {
+        bool ok = false;
+        QString err;
+        PowerShellRunner::run(SplitDns::removeRuleScript(m_nrptTag), &ok, &err, 20000);
+        m_nrptTag.clear();
+    }
     for (const AddedRoute& a : m_added)
     {
         MIB_IPFORWARD_ROW2 row;

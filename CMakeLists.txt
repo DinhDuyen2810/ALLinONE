@@ -475,6 +475,9 @@ add_library(vpn_core STATIC
     src/tools/vpn/direct/IkeKeys.cpp
     src/tools/vpn/direct/IkeSession.h
     src/tools/vpn/direct/IkeSession.cpp
+    # DNS tách miền khi DNS của VPN không phân giải được tên miền công cộng (v1.37.1): dò DNS + luật NRPT.
+    src/tools/vpn/direct/SplitDns.h
+    src/tools/vpn/direct/SplitDns.cpp
     src/tools/vpn/direct/WintunAdapter.h
     src/tools/vpn/direct/WintunAdapter.cpp
     src/tools/vpn/direct/TunnelEngine.h
@@ -496,6 +499,10 @@ target_link_libraries(qr_ui PUBLIC vpn_core)
 # ---- Kiểm thử lõi VPN: cmake --build build --target vpn_tests ----
 add_executable(vpn_tests EXCLUDE_FROM_ALL tests/vpn_tests.cpp)
 target_link_libraries(vpn_tests PRIVATE vpn_core)
+
+# Công cụ kiểm tra TAY của DNS tách miền (v1.37.1): dò máy chủ DNS THẬT (chỉ đọc) và, nếu có Administrator, thử luật NRPT trên miền giả rồi gỡ.
+add_executable(split_dns_real_check EXCLUDE_FROM_ALL tests/split_dns_real_check.cpp)
+target_link_libraries(split_dns_real_check PRIVATE vpn_core)
 
 # Công cụ kiểm tra TAY CHỈ ĐỌC: quét bảng định tuyến THẬT, in card nào được coi là VPN + route trùng giữa các VPN ngoài (v1.37.0).
 add_executable(vpn_route_scan_real_check EXCLUDE_FROM_ALL tests/vpn_route_scan_real_check.cpp)

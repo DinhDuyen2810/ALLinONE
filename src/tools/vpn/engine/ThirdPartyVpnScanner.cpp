@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <QXmlStreamReader>
 
 #ifdef Q_OS_WIN
@@ -90,6 +91,23 @@ QString firstExistingPath(const QStringList& candidates)
         if (!c.isEmpty() && QFileInfo::exists(c))
             return c;
     return {};
+}
+
+bool looksLikeV2VpnClientExe(const QString& fileName)
+{
+    QString norm = fileName.toLower();
+    norm.remove(QLatin1Char('-'));
+    norm.remove(QLatin1Char('_'));
+    norm.remove(QLatin1Char(' '));
+    return norm == QStringLiteral("v2vpnclient.exe");
+}
+
+QString v2vpnProfileDisplayName(const QString& baseName)
+{
+    if (baseName.startsWith(QStringLiteral("v2vpn-"), Qt::CaseInsensitive) ||
+        baseName.startsWith(QStringLiteral("v2vpn_"), Qt::CaseInsensitive))
+        return baseName.mid(6);
+    return baseName;
 }
 
 } // namespace internal
@@ -356,6 +374,78 @@ void scanCisco(QList<ThirdPartyVpnProfile>& out)
     Q_UNUSED(out)
 #endif
 }
+// ---- V2-VPN-Client (V2Secure) ----
+// Client portable (WireGuard + wintun bên trong, xác thực OTP/MFA ở client) - KHÔNG có vị trí cài hay khóa
+// registry cố định (không phải trình cài .msi), nên không dò được như FortiClient/GlobalProtect. Tìm chương
+// trình + hồ sơ ".v2vpn" trong vài thư mục người dùng hay đặt chúng: Documents\VPN (quy ước thấy trên máy
+// đang phát triển), Documents, Desktop. KHÔNG quét Downloads (dễ có hàng chục hồ sơ VPN cũ của người khác/dự
+// án khác chất đống ở đó - liệt kê hết sẽ gây nhiễu, không phải hồ sơ "đang dùng" trên máy này).
+// Ứng dụng KHÔNG đọc nội dung hồ sơ (định dạng riêng, có vẻ đã mã hóa) - chỉ liệt kê TÊN tệp rồi MỞ chương
+// trình thật (ShellExecute, không kèm tham số) để người dùng tự chọn hồ sơ/nhập OTP trong đó, giống hệt cách
+// làm với OpenVPN GUI/Cisco Secure Client ở trên.
+void scanV2Vpn(QList<ThirdPartyVpnProfile>& out)
+{
+#ifdef Q_OS_WIN
+    const QString documents = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    const QStringList dirs = {
+        documents + "/VPN",
+        documents,
+        QStandardPaths::writableLocation(QStandardPaths::DesktopLocation),
+    };
+
+    QString exe;
+    for (const QString& d : dirs)
+    {
+        QDir dir(d);
+        if (!dir.exists())
+            continue;
+        for (const QFileInfo& fi : dir.entryInfoList({"*.exe"}, QDir::Files))
+        {
+            if (internal::looksLikeV2VpnClientExe(fi.fileName()))
+            {
+                exe = fi.absoluteFilePath();
+                break;
+            }
+        }
+        if (!exe.isEmpty())
+            break;
+    }
+
+    QStringList seen;
+    for (const QString& d : dirs)
+    {
+        QDir dir(d);
+        if (!dir.exists())
+            continue;
+        for (const QFileInfo& fi : dir.entryInfoList({"*.v2vpn"}, QDir::Files, QDir::Name))
+        {
+            const QString base = fi.completeBaseName();
+            if (seen.contains(base, Qt::CaseInsensitive))
+                continue;
+            seen << base;
+            ThirdPartyVpnProfile p;
+            p.clientName = "V2-VPN-Client (V2Secure)";
+            p.name = internal::v2vpnProfileDisplayName(base);
+            p.source = fi.absoluteFilePath();
+            p.exePath = exe;
+            out << p;
+        }
+    }
+    // Có chương trình nhưng không thấy hồ sơ nào trong các thư mục trên: vẫn liệt kê một mục để mở chương
+    // trình - người dùng tự chọn/nhập hồ sơ trong đó (giống mục "(chưa có portal lưu sẵn)" của GlobalProtect).
+    if (seen.isEmpty() && !exe.isEmpty())
+    {
+        ThirdPartyVpnProfile p;
+        p.clientName = "V2-VPN-Client (V2Secure)";
+        p.name = "(chưa thấy hồ sơ .v2vpn trong Documents/Desktop)";
+        p.source = exe;
+        p.exePath = exe;
+        out << p;
+    }
+#else
+    Q_UNUSED(out)
+#endif
+}
 } // namespace
 
 QList<ThirdPartyVpnProfile> scan()
@@ -365,6 +455,7 @@ QList<ThirdPartyVpnProfile> scan()
     scanGlobalProtect(out);
     scanOpenVpn(out);
     scanCisco(out);
+    scanV2Vpn(out);
     return out;
 }
 

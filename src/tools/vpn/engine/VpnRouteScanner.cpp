@@ -39,6 +39,10 @@ QString vpnKind(const QString& name, const QString& description, quint32 ifType)
         return {};
 
     // Phần mềm VPN nhận ra qua tên/mô tả card (FortiClient/Cisco/TAP... thường khai card kiểu Ethernet nên không dựa vào ifType được).
+    // V2-VPN-Client (V2Secure) đặt tên card "v2vpn0" nhưng mô tả driver vẫn là "WireGuard Tunnel" (dùng chung wintun) - phải khớp
+    // "v2vpn" TRƯỚC "wireguard" ở dưới, không thì bị gọi chung chung thành "WireGuard".
+    if (has("v2vpn"))
+        return QStringLiteral("V2Secure VPN");
     if (has("wireguard") || has("nordlynx"))
         return QStringLiteral("WireGuard");
     if (has("fortinet") || has("forticlient"))

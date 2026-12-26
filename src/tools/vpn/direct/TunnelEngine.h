@@ -6,6 +6,7 @@
 #include "GpEsp.h"
 #include "IkeSession.h"
 #include "PppSession.h"
+#include "SplitDns.h"
 
 #include <QElapsedTimer>
 #include <QMap>
@@ -14,8 +15,10 @@
 #include <QObject>
 #include <QPointer>
 
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <thread>
 
 class QNetworkAccessManager;
 class QTcpSocket;
@@ -129,6 +132,12 @@ private:
     void writeTunnel(const QByteArray& data);
     void onTick();
 
+    /// DNS tách miền (xem SplitDns.h): sau khi đường hầm lên, dò DNS đầu tiên mà gateway cấp ở LUỒNG PHỤ (gói DNS đi qua adapter nên
+    /// luồng bộ máy phải rảnh để chuyển gói), rồi nếu nó không phân giải được tên miền công cộng thì đổi sang NRPT.
+    void startSplitDnsCheck();
+    void stopSplitDnsCheck();
+    void onSplitDnsProbed(const SplitDns::ProbeResult& r);
+
     QString adapterName() const;
     void fail(const QString& message);
     void teardown(const QString& message);
@@ -197,4 +206,6 @@ private:
 
     std::unique_ptr<WintunAdapter> m_adapter;
     std::unique_ptr<NetConfigurator> m_net;
+    std::thread m_dnsThread;
+    std::atomic_bool m_dnsCancel{false};
 };

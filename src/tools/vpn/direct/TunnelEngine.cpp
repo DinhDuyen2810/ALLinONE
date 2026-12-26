@@ -15,6 +15,8 @@
 #include <QTimer>
 #include <QUdpSocket>
 
+#include <chrono>
+
 namespace
 {
 const QString kAdapterName = QStringLiteral("OneForAll VPN");
@@ -49,6 +51,7 @@ TunnelEngine::~TunnelEngine()
     // Lưới an toàn: tiến trình phụ thoát giữa chừng vẫn phải gỡ tuyến + xóa adapter.
     if (m_esp)
         m_esp->stop();
+    stopSplitDnsCheck();
     if (m_adapter)
         m_adapter->close();
     if (m_net)
@@ -320,6 +323,7 @@ void TunnelEngine::onIkeEstablished(const IkeSession::Result& r)
     log(QStringLiteral("Đường hầm IPsec đã lên: %1").arg(summary));
     emit routesReady(NetConfigurator::plannedRoutes(m_cfg));
     emit connected(summary);
+    startSplitDnsCheck();
 }
 
 // ---- HTTP(S) -------------------------------------------------------------------------------------------
@@ -850,6 +854,7 @@ void TunnelEngine::onGpEspEstablished()
     log(QStringLiteral("Đường hầm ESP đã lên: %1").arg(summary));
     emit routesReady(NetConfigurator::plannedRoutes(m_cfg));
     emit connected(summary);
+    startSplitDnsCheck();
 }
 
 void TunnelEngine::writeTunnel(const QByteArray& data)
@@ -1012,6 +1017,7 @@ void TunnelEngine::onTunnelUp()
     log(QStringLiteral("Đường hầm đã lên: %1 (MTU %2)").arg(summary).arg(mtu));
     emit routesReady(NetConfigurator::plannedRoutes(m_cfg));
     emit connected(summary);
+    startSplitDnsCheck();
 }
 
 void TunnelEngine::deliverToAdapter(const QByteArray& ip)
@@ -1129,6 +1135,59 @@ void TunnelEngine::onTick()
     }
 }
 
+// ---- DNS tách miền -------------------------------------------------------------------------------------
+
+void TunnelEngine::startSplitDnsCheck()
+{
+    stopSplitDnsCheck();
+    if (m_job.noAdapterForTest || !m_adapter || !m_net || m_cfg.fullTunnel() || m_cfg.dns.isEmpty())
+        return; // toàn phần: mọi lưu lượng vào VPN nên DNS của VPN là đúng; không adapter: không có gì để đổi
+    quint32 first = 0;
+    if (!DirectVpn::parseIpv4(m_cfg.dns.first(), &first) || !DirectVpn::isPrivateIpv4(first))
+        return; // DNS đầu tiên là DNS công cộng: Windows hỏi nó trước và nó trả lời nhanh
+    m_dnsCancel = false;
+    m_dnsThread = std::thread([this, first]() {
+        SplitDns::ProbeResult r = SplitDns::probeServer(first, &m_dnsCancel);
+        if (!r.answered && !m_dnsCancel)
+        {
+            // Không có BẤT KỲ phản hồi nào: có thể đường hầm vừa lên còn "khởi động" - chờ một chút rồi dò lại một lần trước khi kết luận
+            // (kết luận sai làm mất phân giải tên nội bộ cả phiên).
+            for (int i = 0; i < 15 && !m_dnsCancel; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!m_dnsCancel)
+                r = SplitDns::probeServer(first, &m_dnsCancel);
+        }
+        if (m_dnsCancel)
+            return;
+        QMetaObject::invokeMethod(this, [this, r]() { onSplitDnsProbed(r); }, Qt::QueuedConnection);
+    });
+}
+
+void TunnelEngine::stopSplitDnsCheck()
+{
+    m_dnsCancel = true;
+    if (m_dnsThread.joinable())
+        m_dnsThread.join(); // luồng thoát trong ~50 ms (kiểm cờ hủy mỗi lần chờ gói)
+}
+
+void TunnelEngine::onSplitDnsProbed(const SplitDns::ProbeResult& r)
+{
+    if (m_phase != Phase::Up || !m_adapter || !m_net)
+        return;
+    const QString first = m_cfg.dns.value(0);
+    if (r.respondsPublic)
+    {
+        log(QStringLiteral("DNS %1 của VPN phân giải được tên miền công cộng - giữ nguyên cấu hình DNS.").arg(first));
+        return;
+    }
+    log(QStringLiteral("DNS %1 của VPN %2 -> chuyển sang DNS tách miền để Internet không bị chậm.")
+            .arg(first, r.answered ? QStringLiteral("không phân giải được tên miền công cộng (trả lỗi)")
+                                   : QStringLiteral("không trả lời tên miền công cộng trong %1 ms").arg(SplitDns::kProbeTimeoutMs)));
+    QString note, err;
+    const bool ok = m_net->applySplitDns(m_adapter->luid(), adapterName(), m_cfg, r.domain, &note, &err);
+    log(ok ? note : QStringLiteral("%1 (%2)").arg(note, err));
+}
+
 // ---- Kết thúc ------------------------------------------------------------------------------------------
 
 void TunnelEngine::stop(const QString& reason)
@@ -1198,6 +1257,7 @@ void TunnelEngine::teardown(const QString& message)
     }
     m_ikeEsp.reset();
     m_ikeNatT = false;
+    stopSplitDnsCheck();
     // Gỡ tuyến TRƯỚC khi xóa adapter (tuyến /32 tới máy chủ nằm trên card mạng thật, không tự mất).
     if (m_net)
         m_net->revert();

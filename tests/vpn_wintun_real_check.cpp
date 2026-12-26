@@ -1,16 +1,19 @@
 // KIỂM TRA TAY (KHÔNG phải bộ test tự động - CẦN QUYỀN ADMINISTRATOR, tạo adapter mạng THẬT): xác nhận lớp
 // adapter của kết nối VPN trực tiếp (WintunAdapter + NetConfigurator) chạy đúng trên máy thật, CHỈ dùng dải
 // địa chỉ thử nghiệm RFC 2544 198.18.0.0/15 (không bao giờ được định tuyến ra Internet) - không đụng tuyến
-// mặc định, không đổi DNS:
+// mặc định, không đổi DNS của card thật (bước 3b chỉ đặt/gỡ DNS + luật NRPT của miền giả ".invalid" trên adapter thử nghiệm):
 //   1. tạo adapter "OneForAll VPN Check", gán 198.18.77.1/32, tuyến 198.18.77.0/24 vào adapter, tuyến /32 tới
 //      "máy chủ" giả 198.18.99.99 qua đường mạng gốc;
 //   2. máy -> đường hầm: gửi UDP tới 198.18.77.2 -> luồng đọc wintun phải nhận đúng gói;
 //   3. đường hầm -> máy: bơm gói UDP (198.18.77.2 -> 198.18.77.1:<cổng>) vào adapter -> socket trên máy nhận;
+//   3b. (v1.37.1) DNS tách miền: DNS giả 10.254.253.53 gỡ khỏi adapter + luật NRPT đặt đúng + tên công cộng không vào luật; revert() gỡ luật;
 //   4. gỡ tuyến + xóa adapter -> tuyến phải biến mất.
 // Kết quả ghi ra tệp (tiến trình nâng quyền không có console để đọc). Chỉ chạy tay:
 //   cmake --build build --target vpn_wintun_real_check
 //   (PowerShell) Start-Process build\vpn_wintun_real_check.exe -ArgumentList '<tệp kết quả>' -Verb RunAs -Wait
 
+#include "core/PowerShellRunner.h"
+#include "tools/vpn/direct/SplitDns.h"
 #include "tools/vpn/direct/WintunAdapter.h"
 
 #include <QCoreApplication>
@@ -175,10 +178,58 @@ int main(int argc, char** argv)
     }
     CHECK(gotIn);
 
+    // 3b) DNS tách miền (v1.37.1) trên adapter THẬT: DNS "do VPN cấp" (10.254.253.53 - dải riêng RFC 1918 (ứng dụng chỉ coi dải riêng là DNS nội bộ), không tồn tại thật) được đặt lên adapter,
+    //     rồi applySplitDns() phải GỠ nó khỏi adapter + đặt luật NRPT cho miền giả; revert() phải gỡ luật. Máy chủ DNS này không tồn tại - chỉ kiểm cấu hình.
+    {
+        NET_LUID nl;
+        nl.Value = adapter.luid();
+        NET_IFINDEX ifIndex = 0;
+        ConvertInterfaceLuidToIndex(&nl, &ifIndex);
+        auto ps = [](const QString& script) {
+            bool ok = false;
+            QString e;
+            const QString o = QString::fromUtf8(PowerShellRunner::run(script, &ok, &e, 60000)).trimmed();
+            if (!ok)
+                line(QStringLiteral("  (PowerShell loi: %1)").arg(e.trimmed()));
+            return o;
+        };
+        const QString getDns = QStringLiteral("(Get-DnsClientServerAddress -InterfaceIndex %1 -AddressFamily IPv4).ServerAddresses -join ','").arg(ifIndex);
+        const QString tag = SplitDns::ruleTag(QStringLiteral("OneForAll VPN Check"));
+        const QString countRule = QStringLiteral("(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq '%1' } | Measure-Object).Count").arg(tag);
+        TunnelConfig dnsCfg = cfg;
+        dnsCfg.dns = QStringList{QStringLiteral("10.254.253.53"), QStringLiteral("8.8.8.8")};
+        CHECK(net.apply(adapter.luid(), dnsCfg, server, 1400, &err));
+        const QString before = ps(getDns);
+        line(QStringLiteral("DNS tren adapter sau apply(): %1").arg(before));
+        CHECK(before.contains(QStringLiteral("10.254.253.53")));
+        QString note, splitErr;
+        const bool split = net.applySplitDns(adapter.luid(), QStringLiteral("OneForAll VPN Check"), dnsCfg, QStringLiteral("oneforall-wintun-check.invalid"), &note, &splitErr);
+        line(QStringLiteral("applySplitDns: %1 | %2 | %3").arg(split).arg(note, splitErr));
+        CHECK(split);
+        const QString after = ps(getDns);
+        line(QStringLiteral("DNS tren adapter sau applySplitDns(): '%1'").arg(after));
+        CHECK(after.isEmpty());
+        CHECK(ps(countRule) == QStringLiteral("1"));
+        const QString eff = ps(QStringLiteral("(Get-DnsClientNrptPolicy -Effective -Namespace 'a.oneforall-wintun-check.invalid' -ErrorAction SilentlyContinue | ForEach-Object { $_.NameServers }) -join ','"));
+        line(QStringLiteral("may chu DNS hieu luc cua a.oneforall-wintun-check.invalid: %1").arg(eff));
+        CHECK(eff.contains(QStringLiteral("10.254.253.53")));
+        // Tên công cộng KHÔNG được đi vào máy chủ của VPN: chính sách hiệu lực của một tên công cộng phải rỗng (dùng DNS mạng gốc).
+        const QString effPublic = ps(QStringLiteral("(Get-DnsClientNrptPolicy -Effective -Namespace 'www.example.com' -ErrorAction SilentlyContinue | ForEach-Object { $_.NameServers }) -join ','"));
+        line(QStringLiteral("may chu DNS hieu luc cua www.example.com: '%1'").arg(effPublic));
+        CHECK(!effPublic.contains(QStringLiteral("10.254.253.53")));
+    }
+
     // 4) dọn dẹp: gỡ tuyến + xóa adapter -> 198.18.77.x KHÔNG còn đi vào adapter cũ.
     const quint64 adapterLuid = adapter.luid();
     receiver.close();
     net.revert();
+    {
+        bool ok = false;
+        QString e;
+        const QString n = QString::fromUtf8(PowerShellRunner::run(QStringLiteral("(Get-DnsClientNrptRule | Where-Object { $_.Comment -like 'OneForAll VPN|OneForAll VPN Check' } | Measure-Object).Count"), &ok, &e, 60000)).trimmed();
+        line(QStringLiteral("so luat NRPT con lai sau revert(): %1").arg(n));
+        CHECK(n == QStringLiteral("0"));
+    }
     adapter.close();
     QThread::msleep(500);
     const quint64 afterLuid = bestRouteLuid(0xC6124D05);

@@ -70,7 +70,13 @@ public:
     /// Đổi metric của MỘT tuyến do chính cấu hình này đã thêm trên adapter (SetIpForwardEntry2). Metric nhỏ = ưu tiên hơn khi nhiều VPN cùng khai một
     /// mạng đích. Từ chối tuyến không do ta thêm.
     bool setRouteMetric(quint64 luid, const IpRoute& dest, quint32 metric, QString* error);
-    /// Gỡ mọi tuyến đã thêm (adapter bị xóa sẽ tự mất IP/tuyến gắn trên nó).
+    /// DNS tách miền cho VPN chia tuyến (xem SplitDns.h): dùng khi DNS gateway cấp KHÔNG phân giải được tên miền công cộng. Đặt luật NRPT
+    /// "miền nội bộ -> máy chủ DNS riêng của VPN" rồi GỠ DNS khỏi adapter, để Internet dùng DNS của mạng gốc (Wi-Fi). `discoveredDomain` = miền
+    /// suy ra từ PTR của máy chủ DNS (có thể rỗng). *note = mô tả đã làm gì (ghi nhật ký). Trả false nếu không gỡ được DNS khỏi adapter.
+    /// Cần Administrator (luật NRPT ở HKLM). Luật được gỡ trong revert().
+    bool applySplitDns(quint64 adapterLuid, const QString& adapterName, const TunnelConfig& cfg, const QString& discoveredDomain,
+                       QString* note, QString* error);
+    /// Gỡ mọi tuyến đã thêm (adapter bị xóa sẽ tự mất IP/tuyến gắn trên nó) và luật NRPT của applySplitDns().
     void revert();
 
 private:
@@ -84,6 +90,7 @@ private:
         quint32 metric;
     };
     QList<AddedRoute> m_added;
+    QString m_nrptTag; ///< nhãn luật NRPT đã đặt (rỗng = chưa đặt) - revert() gỡ đúng luật này
     quint64 m_underlayLuid{0};
     quint32 m_underlayNextHop{0};
     bool m_haveUnderlay{false};

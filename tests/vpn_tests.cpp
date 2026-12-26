@@ -27,13 +27,20 @@
 #include "tools/vpn/engine/VpnRouteConflicts.h"
 #include "tools/vpn/engine/VpnRouteScanner.h"
 #include "tools/vpn/direct/DirectVpnTypes.h"
+#include "tools/vpn/direct/SplitDns.h"
 #include "tools/vpn/direct/WintunAdapter.h"
 #include <QPair>
 #include <QUuid>
 
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QMap>
+#include <QNetworkDatagram>
 #include <QNetworkProxyFactory>
+#include <QUdpSocket>
+#include <atomic>
+#include <functional>
+#include <thread>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
@@ -597,6 +604,25 @@ AllowedIPs = 0.0.0.0/0, ::/0
         const auto empty = WG::parseConfForDisplay("khong phai dinh dang wireguard");
         CHECK(!empty.valid);
         CHECK(!empty.error.isEmpty());
+
+        // .conf chuẩn do V2Secure cấp (v1.37.2 - xem yêu cầu "dùng được cả .conf"): đã là WireGuard chuẩn (không OTP/mã hóa
+        // riêng) nên KHÔNG cần sửa gì ở đây - chỉ thêm ca thật để chắc các trường MTU/PresharedKey/nhiều AllowedIPs cách
+        // nhau bằng dấu phẩy không làm hỏng việc đọc hiển thị (việc CÀI thật do chính wireguard.exe đảm nhiệm).
+        const QString v2conf = R"([Interface]
+PrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=
+Address = 10.10.0.11/32
+MTU = 1360
+
+[Peer]
+PublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=
+PresharedKey = Z1TIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8=
+Endpoint = 171.226.15.190:51820
+AllowedIPs = 10.1.1.0/24, 10.1.4.0/24, 10.1.3.0/24, 10.1.6.0/24, 10.1.5.0/24, 10.1.2.0/24
+PersistentKeepalive = 25
+)";
+        const auto v2parsed = WG::parseConfForDisplay(v2conf);
+        CHECK(v2parsed.valid && v2parsed.address == "10.10.0.11/32" && v2parsed.endpoint == "171.226.15.190:51820");
+        CHECK(v2parsed.allowedIps == "10.1.1.0/24, 10.1.4.0/24, 10.1.3.0/24, 10.1.6.0/24, 10.1.5.0/24, 10.1.2.0/24");
     }
 
     // ---- WireGuardController::internal::isServiceRunningOutput: output mẫu của `sc query` ----
@@ -776,6 +802,15 @@ SERVICE_NAME: WireGuardTunnel$NL-Proton
         CHECK(normalizeServer("  vpn.x.com:10443  ") == "vpn.x.com:10443");
         CHECK(firstExistingPath({"Z:/khong/ton/tai.exe", ""}).isEmpty());
 
+        // V2-VPN-Client (V2Secure, v1.37.2): so khớp LỎNG tên exe (bỏ -/_/khoảng trắng), tên hiển thị bỏ tiền tố "v2vpn-"/"v2vpn_".
+        CHECK(looksLikeV2VpnClientExe("V2-VPN-Client.exe") && looksLikeV2VpnClientExe("v2vpn_client.exe") &&
+              looksLikeV2VpnClientExe("V2 VPN Client.exe") && looksLikeV2VpnClientExe("V2VPNCLIENT.EXE"));
+        CHECK(!looksLikeV2VpnClientExe("V2-VPN-Client-Updater.exe") && !looksLikeV2VpnClientExe("WireGuard.exe") &&
+              !looksLikeV2VpnClientExe("V2EDR.exe"));
+        CHECK(v2vpnProfileDisplayName("v2vpn-PC_V2SOC_DNDuyen") == "PC_V2SOC_DNDuyen");
+        CHECK(v2vpnProfileDisplayName("V2VPN_CMAP_Backup") == "CMAP_Backup");
+        CHECK(v2vpnProfileDisplayName("HoSoKhacTen") == "HoSoKhacTen"); // không có tiền tố quy ước: giữ nguyên
+
         // scan() thật (chỉ đọc registry/tệp - an toàn; máy build thường không cài client nào -> rỗng).
         const auto found = ThirdPartyVpnScanner::scan();
         std::printf("ThirdPartyVpnScanner::scan() that: %d ho so VPN ben thu ba\n", static_cast<int>(found.size()));
@@ -790,10 +825,18 @@ SERVICE_NAME: WireGuardTunnel$NL-Proton
                 CHECK(p.direct == DirectProtocol::FortinetIpsec && p.canConnectDirectly());
             else if (p.clientName == "GlobalProtect" && !p.server.isEmpty())
                 CHECK(p.direct == DirectProtocol::GlobalProtect && p.canConnectDirectly());
-            else if (p.clientName == "OpenVPN" || p.clientName == "Cisco Secure Client")
-                CHECK(p.direct == DirectProtocol::None);
+            else if (p.clientName == "OpenVPN" || p.clientName == "Cisco Secure Client" || p.clientName == "V2-VPN-Client (V2Secure)")
+                CHECK(p.direct == DirectProtocol::None); // V2-VPN-Client: định dạng .v2vpn riêng + OTP - chỉ "Mở phần mềm"
         }
         CHECK(true); // tới đây không crash là đạt
+
+        // Máy phát triển có sẵn Documents\VPN\V2-VPN-Client.exe + một hồ sơ .v2vpn thật (xem ghi nhớ dự án) - xác nhận
+        // scan() THẬT tìm đúng cả hai, không chỉ ở dữ liệu giả. Máy khác không có thì bỏ qua đoạn này (không phải lỗi).
+        bool v2Found = false;
+        for (const auto& p : found)
+            if (p.clientName == "V2-VPN-Client (V2Secure)" && !p.exePath.isEmpty() && p.exePath.contains("V2-VPN-Client", Qt::CaseInsensitive))
+                v2Found = true;
+        std::printf("V2-VPN-Client that tren may nay: %s\n", v2Found ? "tim thay" : "khong thay (binh thuong neu may khac)");
     }
 
     // ---- VpnGateServer::sstpHost: tên miền SSTP <HostName>.opengw.net (lọc chặt dữ liệu từ mạng) ----
@@ -1367,6 +1410,213 @@ SERVICE_NAME: WireGuardTunnel$NL-Proton
             CHECK(!q.contains(R("10.1.1.1/32")) && !q.contains(R("8.8.8.8/32")));
         }
 
+        // ---- DNS tách miền (v1.37.1): VPN đẩy DNS nội bộ không phân giải được tên miền công cộng -> Internet chậm 5-12 giây ----
+        {
+            auto be16 = [](QByteArray& b, quint16 v) { b.append(char(v >> 8)); b.append(char(v & 0xFF)); };
+            auto encName = [](const QString& n) {
+                QByteArray o;
+                for (const QString& l : n.split('.', Qt::SkipEmptyParts))
+                {
+                    o.append(char(l.size()));
+                    o.append(l.toLatin1());
+                }
+                o.append('\0');
+                return o;
+            };
+            // Gói phản hồi dựng tay: header + câu hỏi (sao chép từ truy vấn) + tối đa MỘT bản ghi trả lời (tên = con trỏ nén về câu hỏi).
+            auto makeReply = [&](const QByteArray& q, int rcode, quint16 type, const QByteArray& rdata) {
+                QByteArray r = q;
+                r[2] = char(0x81);
+                r[3] = char(0x80 | rcode);
+                r[7] = rdata.isEmpty() ? char(0) : char(1);
+                if (!rdata.isEmpty())
+                {
+                    r.append(char(0xC0));
+                    r.append(char(0x0C));
+                    be16(r, type);
+                    be16(r, 1);
+                    r.append(QByteArray(4, '\0'));
+                    be16(r, static_cast<quint16>(rdata.size()));
+                    r.append(rdata);
+                }
+                return r;
+            };
+
+            // Tên máy chủ ngược + gói truy vấn
+            CHECK(SplitDns::reverseName(0xC0A8780B) == "11.120.168.192.in-addr.arpa");
+            const QByteArray q = SplitDns::buildQuery(0x1234, "www.example.com", 1);
+            CHECK(q.size() == 12 + 17 + 4 && static_cast<quint8>(q[0]) == 0x12 && static_cast<quint8>(q[1]) == 0x34);
+            CHECK(static_cast<quint8>(q[2]) == 0x01 && static_cast<quint8>(q[3]) == 0x00 && q[5] == 1); // RD, 1 câu hỏi
+            CHECK(!SplitDns::parseReply(q, 0x1234).valid); // truy vấn không phải phản hồi
+
+            // Phân tích phản hồi: PTR có con trỏ nén, rcode, sai id, gói cụt, vòng con trỏ
+            {
+                const QByteArray qq = SplitDns::buildQuery(0x4242, "x.corp.local", 12);
+                QByteArray ptr;
+                ptr.append(char(3));
+                ptr.append("dc1");
+                ptr.append(char(0xC0));
+                ptr.append(char(0x0E)); // -> "corp.local" bắt đầu ở byte 14 của câu hỏi
+                const SplitDns::Reply r = SplitDns::parseReply(makeReply(qq, 0, 12, ptr), 0x4242);
+                CHECK(r.valid && r.rcode == 0 && r.answers == 1 && r.ptrNames == QStringList{"dc1.corp.local"});
+                CHECK(!SplitDns::parseReply(makeReply(qq, 0, 12, ptr), 0x4243).valid); // sai id
+                const SplitDns::Reply sf = SplitDns::parseReply(makeReply(qq, 2, 12, QByteArray()), 0x4242);
+                CHECK(sf.valid && sf.rcode == 2 && sf.answers == 0 && sf.ptrNames.isEmpty());
+                const SplitDns::Reply nx = SplitDns::parseReply(makeReply(qq, 3, 12, QByteArray()), 0x4242);
+                CHECK(nx.valid && nx.rcode == 3);
+                CHECK(!SplitDns::parseReply(QByteArray(5, '\x81'), 0).valid);
+                // Con trỏ nén về byte 0 (đầu gói, là ID chứ không phải tên): không được treo/sập, chỉ không đọc được tên
+                const SplitDns::Reply lr = SplitDns::parseReply(makeReply(qq, 0, 12, QByteArray("\xC0\x00", 2)), 0x4242);
+                CHECK(lr.valid && lr.answers == 1 && lr.ptrNames.isEmpty());
+                QByteArray cut = makeReply(qq, 0, 12, ptr);
+                cut.chop(3); // cụt giữa bản ghi: không sập, vẫn báo rcode
+                CHECK(SplitDns::parseReply(cut, 0x4242).valid);
+            }
+
+            // Suy miền nội bộ từ tên PTR của máy chủ DNS
+            CHECK(SplitDns::domainFromHostName("dc1.corp.local") == "corp.local");
+            CHECK(SplitDns::domainFromHostName("dxc.local") == "dxc.local");             // ca thật của người dùng
+            CHECK(SplitDns::domainFromHostName("DC1.Hanoi.Corp.VN.") == "hanoi.corp.vn"); // hoa/thường + dấu chấm cuối
+            CHECK(SplitDns::domainFromHostName("dc1").isEmpty() && SplitDns::domainFromHostName("").isEmpty());
+            CHECK(SplitDns::domainFromHostName("a b.corp.local").isEmpty() && SplitDns::domainFromHostName("x'y.corp.local").isEmpty());
+            CHECK(SplitDns::domainFromHostName("a..b.local").isEmpty());
+
+            // Danh sách miền cho luật NRPT: ".x" (mọi tên con) + "x" (chính tên miền), bỏ trùng, bỏ giá trị lạ
+            CHECK(SplitDns::namespacesFor({}, "dxc.local") == (QStringList{".dxc.local", "dxc.local"}));
+            CHECK(SplitDns::namespacesFor({"corp.local", ".corp.local", "A.B"}, "corp.local") ==
+                  (QStringList{".corp.local", "corp.local", ".a.b", "a.b"}));
+            CHECK(SplitDns::namespacesFor({"x.com, y.com;z.com"}, "") == (QStringList{".x.com", "x.com", ".y.com", "y.com", ".z.com", "z.com"}));
+            CHECK(SplitDns::namespacesFor({"ev'il.com"}, "").isEmpty());           // ký tự lạ -> loại, không bao giờ vào script
+            CHECK(SplitDns::namespacesFor({"a b"}, "") == (QStringList{".a", "a", ".b", "b"})); // khoảng trắng là dấu tách
+            CHECK(SplitDns::namespacesFor({}, "").isEmpty());
+
+            // Script NRPT: nhãn riêng từng adapter, thoát nháy đơn, có xóa cache DNS
+            {
+                const QString tag = SplitDns::ruleTag("OneForAll - VPN_A");
+                CHECK(tag == "OneForAll VPN|OneForAll - VPN_A");
+                const QString add = SplitDns::addRuleScript(tag, {".dxc.local", "dxc.local"}, {"192.168.120.11"});
+                CHECK(add.contains("Add-DnsClientNrptRule -Namespace @('.dxc.local','dxc.local') -NameServers @('192.168.120.11')"));
+                CHECK(add.contains("$tag = 'OneForAll VPN|OneForAll - VPN_A'") && add.contains("Clear-DnsClientCache"));
+                CHECK(add.contains("Get-NetAdapter -Name $an")); // gỡ luật mồ côi
+                const QString evil = SplitDns::addRuleScript("OneForAll VPN|a'b", {}, {});
+                CHECK(evil.contains("$tag = 'OneForAll VPN|a''b'") && !evil.contains("a'b'"));
+                const QString rem = SplitDns::removeRuleScript(tag);
+                CHECK(rem.contains("$_.Comment -eq $tag") && rem.contains("Remove-DnsClientNrptRule") && !rem.contains("Add-DnsClientNrptRule"));
+            }
+
+            // Dò máy chủ DNS GIẢ trên 127.0.0.1 (cổng ngẫu nhiên): máy chủ chạy ở luồng chính (vòng sự kiện), probeServer chạy ở luồng phụ
+            struct Question
+            {
+                quint16 id{0};
+                QString name;
+                quint16 type{0};
+            };
+            auto parseQuestion = [](const QByteArray& pkt) {
+                Question qn;
+                qn.id = static_cast<quint16>((static_cast<quint8>(pkt[0]) << 8) | static_cast<quint8>(pkt[1]));
+                int pos = 12;
+                QStringList labels;
+                while (pos < pkt.size() && pkt[pos] != 0)
+                {
+                    const int len = static_cast<quint8>(pkt[pos]);
+                    labels << QString::fromLatin1(pkt.constData() + pos + 1, len);
+                    pos += 1 + len;
+                }
+                qn.name = labels.join('.');
+                qn.type = static_cast<quint16>((static_cast<quint8>(pkt[pos + 1]) << 8) | static_cast<quint8>(pkt[pos + 2]));
+                return qn;
+            };
+            using Handler = std::function<QByteArray(const QByteArray& query, int nth)>; // nth = lần thứ mấy thấy câu hỏi này (từ 1)
+            auto runProbe = [&](const Handler& handler, int timeoutMs, bool cancelEarly, qint64* elapsedMs) {
+                QUdpSocket srv;
+                CHECK(srv.bind(QHostAddress::LocalHost, 0));
+                QMap<QString, int> seen;
+                QObject::connect(&srv, &QUdpSocket::readyRead, [&]() {
+                    while (srv.hasPendingDatagrams())
+                    {
+                        const QNetworkDatagram d = srv.receiveDatagram();
+                        // Windows: probeServer thoát sớm (DNS khỏe) rồi đóng socket -> phản hồi thừa của máy chủ giả nhận ICMP "cổng đóng"
+                        // (WSAECONNRESET) và Qt giao một datagram RỖNG cho máy chủ giả - bỏ qua, không phải truy vấn.
+                        if (d.data().size() < 17)
+                            continue;
+                        const Question qn = parseQuestion(d.data());
+                        const QByteArray rep = handler(d.data(), ++seen[qn.name + "/" + QString::number(qn.type)]);
+                        if (!rep.isEmpty())
+                            srv.writeDatagram(d.makeReply(rep));
+                    }
+                });
+                SplitDns::ProbeResult res;
+                std::atomic_bool done{false};
+                std::atomic_bool cancel{false};
+                QElapsedTimer t;
+                t.start();
+                std::thread th([&]() {
+                    res = SplitDns::probeServer(0x7F000001, &cancel, timeoutMs, srv.localPort());
+                    done = true;
+                });
+                while (!done)
+                {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+                    if (cancelEarly && t.elapsed() > 300)
+                        cancel = true;
+                }
+                th.join();
+                if (elapsedMs)
+                    *elapsedMs = t.elapsed();
+                return res;
+            };
+            auto ptrRdata = [&](const QString& host) { return encName(host); };
+            auto aRdata = QByteArray::fromHex("08080808");
+            qint64 ms = 0;
+
+            // 1) DNS khỏe: trả A -> xong NGAY (không chờ hết hạn)
+            {
+                const SplitDns::ProbeResult r = runProbe([&](const QByteArray& qy, int) {
+                    const Question qn = parseQuestion(qy);
+                    return qn.type == 12 ? makeReply(qy, 0, 12, ptrRdata("dc1.corp.local")) : makeReply(qy, 0, 1, aRdata);
+                }, 3000, false, &ms);
+                CHECK(r.answered && r.respondsPublic && ms < 1500);
+            }
+            // 2) NXDOMAIN cho tên công cộng vẫn là "máy chủ phản hồi" (chỉ lọc tên) - không đổi cấu hình DNS
+            {
+                const SplitDns::ProbeResult r = runProbe([&](const QByteArray& qy, int) { return makeReply(qy, 3, 1, QByteArray()); }, 3000, false, &ms);
+                CHECK(r.answered && r.respondsPublic);
+            }
+            // 3) ĐÚNG ca của người dùng: AD nội bộ - tên công cộng SERVFAIL, PTR trả "dxc.local"
+            {
+                const SplitDns::ProbeResult r = runProbe([&](const QByteArray& qy, int) {
+                    const Question qn = parseQuestion(qy);
+                    return qn.type == 12 ? makeReply(qy, 0, 12, ptrRdata("dxc.local")) : makeReply(qy, 2, 1, QByteArray());
+                }, 3000, false, &ms);
+                CHECK(r.answered && !r.respondsPublic && r.domain == "dxc.local" && ms < 1500); // trả lời hết -> không chờ hết hạn
+            }
+            // 4) Tên công cộng IM LẶNG (treo như forwarder hỏng), PTR có tên 3 nhãn -> chờ hết hạn rồi báo không phân giải được
+            {
+                const SplitDns::ProbeResult r = runProbe([&](const QByteArray& qy, int) {
+                    const Question qn = parseQuestion(qy);
+                    return qn.type == 12 ? makeReply(qy, 0, 12, ptrRdata("dc1.hanoi.corp.vn")) : QByteArray();
+                }, 1300, false, &ms);
+                CHECK(r.answered && !r.respondsPublic && r.domain == "hanoi.corp.vn" && ms >= 1200 && ms < 3000);
+            }
+            // 5) Rơi gói đầu: bỏ qua lần gửi đầu, chỉ trả lời lần gửi lại (sau 1 giây) -> vẫn nhận ra DNS khỏe
+            {
+                const SplitDns::ProbeResult r = runProbe([&](const QByteArray& qy, int nth) {
+                    return nth < 2 ? QByteArray() : makeReply(qy, 0, 1, aRdata);
+                }, 3000, false, &ms);
+                CHECK(r.respondsPublic && ms >= 900 && ms < 2500);
+            }
+            // 6) Không ai trả lời gì
+            {
+                const SplitDns::ProbeResult r = runProbe([&](const QByteArray&, int) { return QByteArray(); }, 700, false, &ms);
+                CHECK(!r.answered && !r.respondsPublic && r.domain.isEmpty() && ms >= 650 && ms < 2500);
+            }
+            // 7) Hủy giữa chừng -> thoát sớm (đóng phiên VPN không bị treo chờ luồng dò)
+            {
+                const SplitDns::ProbeResult r = runProbe([&](const QByteArray&, int) { return QByteArray(); }, 5000, true, &ms);
+                CHECK(!r.respondsPublic && ms < 1500);
+            }
+        }
+
         // Phủ mạng
         CHECK(VpnRoutes::covers(R("10.0.0.0/8"), R("10.5.0.0/16")) && !VpnRoutes::covers(R("10.5.0.0/16"), R("10.0.0.0/8")));
         CHECK(VpnRoutes::covers(R("10.0.0.0/8"), R("10.0.0.0/8")) && VpnRoutes::covers(R("0.0.0.0/0"), R("192.168.1.0/24")));
@@ -1565,6 +1815,7 @@ SERVICE_NAME: WireGuardTunnel$NL-Proton
         CHECK(VpnRouteScan::vpnKind("Ethernet 3", "Fortinet SSL VPN Virtual Ethernet Adapter", 6) == "FortiClient");
         CHECK(VpnRouteScan::vpnKind("Ethernet 2", "Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter for Windows x64", 6) == "Cisco AnyConnect");
         CHECK(VpnRouteScan::vpnKind("wg0", "WireGuard Tunnel", 53) == "WireGuard");
+        CHECK(VpnRouteScan::vpnKind("v2vpn0", "WireGuard Tunnel", 53) == "V2Secure VPN"); // V2-VPN-Client: card "v2vpnN" nhưng driver vẫn báo "WireGuard Tunnel" (dùng chung wintun)
         CHECK(VpnRouteScan::vpnKind("Ethernet 5", "TAP-Windows Adapter V9", 6) == "OpenVPN");
         CHECK(VpnRouteScan::vpnKind("Ethernet 4", "PANGP Virtual Ethernet Adapter Secure", 6) == "GlobalProtect");
         CHECK(VpnRouteScan::vpnKind("Cty ABC", "WAN Miniport (SSTP)", 23) == "VPN Windows");         // VPN dựng sẵn của Windows = card PPP

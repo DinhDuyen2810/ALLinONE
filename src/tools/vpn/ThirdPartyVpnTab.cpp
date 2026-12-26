@@ -321,7 +321,7 @@ void ThirdPartyVpnTab::buildUi()
     root->setSpacing(10);
 
     auto* hint = new QLabel(
-        "Các kết nối VPN đã cấu hình sẵn trên máy (FortiClient, GlobalProtect, OpenVPN, Cisco) và các hồ sơ bạn TỰ THÊM ở tab "
+        "Các kết nối VPN đã cấu hình sẵn trên máy (FortiClient, GlobalProtect, OpenVPN, Cisco, V2-VPN-Client) và các hồ sơ bạn TỰ THÊM ở tab "
         "\"VPN hệ thống\" (nút \"Thêm hồ sơ\" → GlobalProtect/FortiClient). Hồ sơ FortiClient SSL-VPN/IPsec và GlobalProtect KẾT NỐI "
         "TRỰC TIẾP được ngay tại đây bằng tài khoản cơ quan (có thể lưu tài khoản - mã hóa bởi Windows; cần bấm Yes ở hộp thoại "
         "Administrator). NỐI NHIỀU VPN CÙNG LÚC: chọn từng hồ sơ rồi bấm Kết nối (mỗi VPN một adapter riêng); hai VPN khai trùng mạng "
@@ -457,7 +457,7 @@ void ThirdPartyVpnTab::reload()
                                             (CredentialStore::has(p.server) ? QStringLiteral(" · đã lưu TK") : QString())
                                       : QStringLiteral("— chỉ mở phần mềm"),
             p.canConnectDirectly() ? QString()
-                                   : QStringLiteral("Loại kết nối này (vd FortiClient IPsec, OpenVPN, Cisco) chưa hỗ trợ "
+                                   : QStringLiteral("Loại kết nối này (vd FortiClient IPsec, OpenVPN, Cisco, V2-VPN-Client) chưa hỗ trợ "
                                                     "kết nối trực tiếp - dùng \"Mở phần mềm\"."));
         const QString key = keyOf(p);
         const Active* act = m_active.value(key);
@@ -466,7 +466,7 @@ void ThirdPartyVpnTab::reload()
             m_table->item(i, 4)->setForeground(QColor(act->connected ? "#1a7f37" : "#9a6700"));
     }
     if (m_profiles.isEmpty())
-        m_statusLabel->setText("Không tìm thấy hồ sơ VPN nào từ FortiClient/GlobalProtect/OpenVPN/Cisco trên máy này. "
+        m_statusLabel->setText("Không tìm thấy hồ sơ VPN nào từ FortiClient/GlobalProtect/OpenVPN/Cisco/V2-VPN-Client trên máy này. "
                                "Nếu bạn đã cài một trong số đó và đã cấu hình kết nối, hãy bấm \"Quét lại\". Hoặc tự thêm hồ sơ "
                                "GlobalProtect/FortiClient ở tab \"VPN hệ thống\" (nút \"Thêm hồ sơ\").");
     else
