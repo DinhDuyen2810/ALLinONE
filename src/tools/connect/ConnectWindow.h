@@ -3,6 +3,7 @@
 #include <QWidget>
 
 class ConnectSessionController;
+class GridTab;
 class PairingTab;
 class PeersTab;
 class QLabel;
@@ -36,5 +37,6 @@ private:
     QTabWidget* m_tabs{nullptr};
     PairingTab* m_pairingTab{nullptr};
     PeersTab* m_peersTab{nullptr};
+    GridTab* m_gridTab{nullptr};
     QPlainTextEdit* m_logView{nullptr};
 };

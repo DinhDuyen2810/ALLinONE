@@ -42,6 +42,7 @@
 #include "tools/connect/engine/PeerDiscovery.h"
 #include "tools/connect/engine/PeerStore.h"
 #include "tools/connect/engine/ProtocolMessage.h"
+#include "tools/connect/model/GridLayout.h"
 
 /// Chạy vòng lặp sự kiện cho tới khi predicate() đúng hoặc hết thời gian chờ. Trả về true nếu đạt được
 /// predicate trước timeout. Dùng cho test bất đồng bộ (TCP/UDP) mà không cần thêm Qt6::Test.
@@ -1095,6 +1096,93 @@ int main(int argc, char** argv)
         CHECK(EdgeDetector::returnPoint(QRect(), ScreenSide::Left, QPoint(5, 5), 32) == QPoint(5, 5));
     }
 
+    // ---- GridLayoutCodec: chỉ test mã hoá/giải mã thuần (QDataStream), không đụng ConnectSessionController
+    {
+        QList<GridCell> cells;
+        cells.append(GridCell{"aaaa-may-a", "Máy A", 0, 0, true});
+        cells.append(GridCell{"bbbb-may-b", "Máy B", 0, 1, false});
+        cells.append(GridCell{"cccc-may-c", "Máy C", -1, 2, false}); // row âm vẫn phải round-trip đúng
+
+        const QByteArray encoded = GridLayoutCodec::encodeCells(cells);
+        CHECK(!encoded.isEmpty());
+        QList<GridCell> decoded;
+        bool ok = false;
+        decoded = GridLayoutCodec::decodeCells(encoded, &ok);
+        CHECK(ok);
+        CHECK(decoded.size() == cells.size());
+        for (int i = 0; i < cells.size(); ++i)
+        {
+            CHECK(decoded[i].id == cells[i].id);
+            CHECK(decoded[i].machineName == cells[i].machineName);
+            CHECK(decoded[i].row == cells[i].row);
+            CHECK(decoded[i].col == cells[i].col);
+            CHECK(decoded[i].isMaster == cells[i].isMaster);
+        }
+
+        // Dữ liệu rác/cắt cụt phải bị từ chối, không crash
+        ok = true;
+        GridLayoutCodec::decodeCells(QByteArray("khong-phai-du-lieu-hop-le"), &ok);
+        CHECK(!ok);
+        ok = true;
+        GridLayoutCodec::decodeCells(encoded.left(encoded.size() / 2), &ok);
+        CHECK(!ok);
+        ok = true;
+        GridLayoutCodec::decodeCells(QByteArray(), &ok);
+        CHECK(!ok);
+
+        // Giới hạn 256 ô: vượt quá phải bị từ chối khi giải mã (không phải lúc mã hoá)
+        {
+            QByteArray big;
+            QDataStream s(&big, QIODevice::WriteOnly);
+            s.setVersion(QDataStream::Qt_6_0);
+            s << quint32(300);
+            for (int i = 0; i < 300; ++i)
+                s << QString("peer-%1").arg(i) << QString("Máy %1").arg(i) << qint32(i) << qint32(0) << false;
+            ok = true;
+            GridLayoutCodec::decodeCells(big, &ok);
+            CHECK(!ok);
+        }
+
+        // GridIntroduction: có khoá (giới thiệu mới) và không khoá (chỉ cập nhật hướng)
+        GridIntroduction introWithKey;
+        introWithKey.address = "192.168.1.50";
+        introWithKey.port = 45123;
+        introWithKey.key = CryptoSession::randomBytes(32);
+        const QByteArray encodedIntro = GridLayoutCodec::encodeIntroduction(introWithKey);
+        CHECK(!encodedIntro.isEmpty());
+        ok = false;
+        const GridIntroduction decodedIntro = GridLayoutCodec::decodeIntroduction(encodedIntro, &ok);
+        CHECK(ok);
+        CHECK(decodedIntro.address == introWithKey.address);
+        CHECK(decodedIntro.port == introWithKey.port);
+        CHECK(decodedIntro.key == introWithKey.key);
+
+        GridIntroduction introNoKey;
+        introNoKey.address = "192.168.1.51";
+        introNoKey.port = 45124;
+        CHECK(introNoKey.key.isEmpty());
+        const QByteArray encodedIntroNoKey = GridLayoutCodec::encodeIntroduction(introNoKey);
+        ok = false;
+        const GridIntroduction decodedIntroNoKey = GridLayoutCodec::decodeIntroduction(encodedIntroNoKey, &ok);
+        CHECK(ok);
+        CHECK(decodedIntroNoKey.address == introNoKey.address);
+        CHECK(decodedIntroNoKey.port == introNoKey.port);
+        CHECK(decodedIntroNoKey.key.isEmpty());
+
+        // Khoá sai kích thước (không rỗng, không đủ 32 byte) phải bị từ chối
+        GridIntroduction introBadKey;
+        introBadKey.address = "192.168.1.52";
+        introBadKey.port = 1;
+        introBadKey.key = QByteArray(10, '\x01');
+        ok = true;
+        GridLayoutCodec::decodeIntroduction(GridLayoutCodec::encodeIntroduction(introBadKey), &ok);
+        CHECK(!ok);
+
+        ok = true;
+        GridLayoutCodec::decodeIntroduction(QByteArray("rac"), &ok);
+        CHECK(!ok);
+    }
+
     // ---- InputHook: chỉ test logic thuần (tính delta, cổng active, nhận diện hotkey) qua gọi thẳng
     // onRaw*() - KHÔNG gọi install() với active=true và KHÔNG dùng InputInjector thật trong test tự
     // động, vì làm vậy sẽ thật sự khóa/chiếm chuột và bàn phím của người đang ngồi máy chạy test này.
@@ -2107,6 +2195,21 @@ int main(int argc, char** argv)
         }
         CHECK(a.isPeerConnected("bbbb-may-b") && b.isPeerConnected("aaaa-may-a")); // trả quyền không làm rớt phiên
 
+        // ---- Tự trả quyền điều khiển khi con trỏ đi NGƯỢC RA lại đúng biên đã đi vào, không cần
+        // Ctrl+Alt+Home (A trao quyền ở biên Right -> B đi vào từ biên đối diện Left) ----
+        CHECK(b.controlledEntrySideForTesting() == ScreenSide::None); // chưa bị điều khiển, chưa ghi nhận biên nào
+        CHECK(!b.simulateControlledReturnEdgeForTesting()); // không ở vai trò BeingControlled -> false
+        CHECK(a.requestControlForTesting("bbbb-may-b", ScreenSide::Right));
+        CHECK(waitUntil([&] { return b.currentRole() == ControlRole::BeingControlled; }));
+        CHECK(b.controlledEntrySideForTesting() == ScreenSide::Left); // oppositeSide(Right)
+        CHECK(b.simulateControlledReturnEdgeForTesting());
+        CHECK(b.currentRole() == ControlRole::Idle);
+        CHECK(b.controlledEntrySideForTesting() == ScreenSide::None); // dọn sạch sau khi trả quyền
+        CHECK(waitUntil([&] { return a.currentRole() == ControlRole::Idle; }));
+        CHECK(!a.isHookActive());
+        CHECK(!b.simulateControlledReturnEdgeForTesting()); // đã về Idle -> không còn gì để trả nữa
+        CHECK(a.isPeerConnected("bbbb-may-b") && b.isPeerConnected("aaaa-may-a")); // không làm rớt phiên
+
         // ---- Người ngồi ở máy BỊ điều khiển bấm Ctrl+Alt+Home: ngắt được ngay, máy điều khiển tắt hook ----
         CHECK(a.requestControlForTesting("bbbb-may-b", ScreenSide::Right));
         CHECK(waitUntil([&] { return b.currentRole() == ControlRole::BeingControlled; }));
@@ -2181,6 +2284,225 @@ int main(int argc, char** argv)
         a.stop();
         b.stop();
         CHECK(!a.isRunning() && !b.isRunning());
+    }
+
+    // ---- BA ConnectSessionController thật (A - B - C, A KHÔNG ghép đôi trực tiếp với C): điều khiển đi
+    // xuyên qua máy ở giữa (B) trong một lần kéo chuột - RELAY đa chặng. B chỉ cần phiên trực tiếp với A
+    // VÀ với C (không cần A biết gì về C). ----
+    {
+        QTemporaryDir tmp;
+        CHECK(tmp.isValid());
+        PeerStore storeA(tmp.filePath("peers_a.json"));
+        PeerStore storeB(tmp.filePath("peers_b.json"));
+        PeerStore storeC(tmp.filePath("peers_c.json"));
+        FakeInjector injectorA, injectorB, injectorC;
+
+        auto configure = [](ConnectSessionController& c, const QString& id, const QString& name, PeerStore* store,
+                            FakeInjector* injector) {
+            ConnectSessionController::TestConfig cfg;
+            cfg.identity.id = id;
+            cfg.identity.machineName = name;
+            cfg.store = store;
+            cfg.injector = injector;
+            cfg.installGlobalHook = false;
+            cfg.enableDiscovery = false;
+            cfg.enableClipboardSync = false;
+            cfg.usePreferredPort = false;
+            cfg.housekeepingIntervalMs = 100;
+            c.configureForTesting(cfg);
+        };
+
+        ConnectSessionController a, b, c;
+        configure(a, "aaaa-may-a", "May A", &storeA, &injectorA);
+        configure(b, "bbbb-may-b", "May B", &storeB, &injectorB);
+        configure(c, "cccc-may-c", "May C", &storeC, &injectorC);
+        QString err;
+        CHECK(a.start(&err) && b.start(&err) && c.start(&err));
+
+        // Ghép đôi A<->B và B<->C (KHÔNG ghép đôi A<->C - A không hề biết C tồn tại).
+        const QString codeAB = a.beginPairingSession();
+        b.connectWithCode(QHostAddress::LocalHost, a.listenPort(), codeAB);
+        CHECK(waitUntil([&] { return storeA.find("bbbb-may-b") != nullptr && storeB.find("aaaa-may-a") != nullptr; }));
+        const QString codeBC = b.beginPairingSession();
+        c.connectWithCode(QHostAddress::LocalHost, b.listenPort(), codeBC);
+        CHECK(waitUntil([&] { return storeB.find("cccc-may-c") != nullptr && storeC.find("bbbb-may-b") != nullptr; }));
+
+        CHECK(waitUntil([&] { return a.isPeerConnected("bbbb-may-b") && b.isPeerConnected("aaaa-may-a") &&
+                                     b.isPeerConnected("cccc-may-c") && c.isPeerConnected("bbbb-may-b"); }, 8000));
+        pump(400);
+
+        // Lưới: A -- (Phải) --> B -- (Phải) --> C, tức B ở bên trái của C, A ở bên trái của B.
+        a.setPeerSide("bbbb-may-b", ScreenSide::Right);
+        b.setPeerSide("aaaa-may-a", ScreenSide::Left);
+        b.setPeerSide("cccc-may-c", ScreenSide::Right);
+        c.setPeerSide("bbbb-may-b", ScreenSide::Left);
+
+        // ---- A điều khiển B (trực tiếp, như bình thường) ----
+        CHECK(a.requestControlForTesting("bbbb-may-b", ScreenSide::Right));
+        CHECK(a.currentRole() == ControlRole::Controlling);
+        CHECK(waitUntil([&] { return b.currentRole() == ControlRole::BeingControlled; }));
+        CHECK(b.controlledEntrySideForTesting() == ScreenSide::Left);
+        CHECK(b.relayTargetPeerIdForTesting().isEmpty()); // chưa relay - B đang là "front"
+
+        // ---- Chuột trên A đi xuyên B, chạm biên Phải của B (nơi có C) - B RELAY tiếp sang C, KHÔNG đổi vai
+        // trò cục bộ của B (vẫn BeingControlled bởi A), chỉ đổi nơi input thật sự được tiêm vào. ----
+        CHECK(!b.simulateRelayStartForTesting("aaaa-may-a", ScreenSide::Left)); // không relay NGƯỢC lại A
+        CHECK(b.simulateRelayStartForTesting("cccc-may-c", ScreenSide::Right));
+        CHECK(b.currentRole() == ControlRole::BeingControlled); // vai trò KHÔNG đổi
+        CHECK(b.relayTargetPeerIdForTesting() == "cccc-may-c");
+        CHECK(waitUntil([&] { return c.currentRole() == ControlRole::BeingControlled; }));
+        CHECK(c.controlledEntrySideForTesting() == ScreenSide::Left);
+        CHECK(!b.simulateRelayStartForTesting("cccc-may-c", ScreenSide::Right)); // đang relay rồi
+
+        // ---- Input "phần cứng" trên A phải tới ĐÚNG C (máy đang thật sự hiển thị con trỏ), B chỉ là trạm
+        // trung chuyển - KHÔNG tiêm gì vào B. ----
+        InputHook* hookA = a.hookForTesting();
+        CHECK(hookA != nullptr);
+        if (hookA)
+        {
+            CHECK(hookA->onRawKey(0x43, 46, true, false) == true);
+            CHECK(waitUntil([&] { return injectorC.countKey(0x43, true) == 1; }));
+            CHECK(hookA->onRawMouseMove(130, 100, 100, 100) == true);
+            CHECK(waitUntil([&] { return injectorC.relativeMoves.size() == 1; }));
+            CHECK(injectorB.keys.isEmpty() && injectorB.relativeMoves.isEmpty()); // B không tiêm gì cả
+            hookA->onRawKey(0x43, 46, false, false);
+            CHECK(waitUntil([&] { return injectorC.countKey(0x43, false) == 1; }));
+        }
+
+        // ---- C tự trả quyền (đưa chuột ngược ra lại biên Trái) - B tự làm "front" trở lại, KHÔNG đổi vai
+        // trò (vẫn BeingControlled bởi A), và chuyển tiếp từ đây về sau phải tới ĐÚNG B. ----
+        CHECK(c.simulateControlledReturnEdgeForTesting());
+        CHECK(waitUntil([&] { return c.currentRole() == ControlRole::Idle; }));
+        CHECK(waitUntil([&] { return b.relayTargetPeerIdForTesting().isEmpty(); }));
+        CHECK(b.currentRole() == ControlRole::BeingControlled); // B vẫn bị A điều khiển, chỉ thôi relay
+        CHECK(a.currentRole() == ControlRole::Controlling); // A không hề hay biết gì về việc relay/trả relay
+        if (hookA)
+        {
+            CHECK(hookA->onRawKey(0x44, 32, true, false) == true);
+            CHECK(waitUntil([&] { return injectorB.countKey(0x44, true) == 1; }));
+            CHECK(injectorC.countKey(0x44, true) == 0); // không còn đi tới C nữa
+            hookA->onRawKey(0x44, 32, false, false);
+            CHECK(waitUntil([&] { return injectorB.countKey(0x44, false) == 1; }));
+        }
+
+        // ---- Relay lại lần hai rồi B "biến mất" (rớt kết nối) giữa chừng: C phải tự về Idle (B báo trước
+        // khi dừng), A cũng phải tự về Idle (không ai kẹt chờ mãi) ----
+        CHECK(b.simulateRelayStartForTesting("cccc-may-c", ScreenSide::Right));
+        CHECK(waitUntil([&] { return c.currentRole() == ControlRole::BeingControlled; }));
+        b.stop();
+        CHECK(!b.isRunning());
+        CHECK(waitUntil([&] { return c.currentRole() == ControlRole::Idle; }));
+        CHECK(waitUntil([&] { return a.currentRole() == ControlRole::Idle; }));
+        CHECK(!a.isHookActive());
+
+        a.stop();
+        c.stop();
+        CHECK(!a.isRunning() && !c.isRunning());
+    }
+
+    // ---- pushGridLayout(): BA ConnectSessionController (P đẩy lưới - X, Y; X và Y CHƯA từng ghép đôi với
+    // nhau). P đặt X, Y kề nhau trong lưới (không kề P) -> P phải tự giới thiệu (GridNeighborIntroduce, khóa
+    // MỚI dùng chung) để X, Y tự ghép đôi trực tiếp với nhau VÀ đủ để điều khiển nhau thẳng, không cần P làm
+    // trạm trung chuyển về sau. ----
+    {
+        QTemporaryDir tmp;
+        CHECK(tmp.isValid());
+        PeerStore storeP(tmp.filePath("peers_p.json"));
+        PeerStore storeX(tmp.filePath("peers_x.json"));
+        PeerStore storeY(tmp.filePath("peers_y.json"));
+        FakeInjector injectorP, injectorX, injectorY;
+
+        auto configure = [](ConnectSessionController& c, const QString& id, const QString& name, PeerStore* store,
+                            FakeInjector* injector) {
+            ConnectSessionController::TestConfig cfg;
+            cfg.identity.id = id;
+            cfg.identity.machineName = name;
+            cfg.store = store;
+            cfg.injector = injector;
+            cfg.installGlobalHook = false;
+            cfg.enableDiscovery = false;
+            cfg.enableClipboardSync = false;
+            cfg.usePreferredPort = false;
+            cfg.housekeepingIntervalMs = 100;
+            c.configureForTesting(cfg);
+        };
+
+        ConnectSessionController p, x, y;
+        configure(p, "pppp-may-p", "May P", &storeP, &injectorP);
+        configure(x, "xxxx-may-x", "May X", &storeX, &injectorX);
+        configure(y, "yyyy-may-y", "May Y", &storeY, &injectorY);
+        QString err;
+        CHECK(p.start(&err) && x.start(&err) && y.start(&err));
+
+        // Ghép đôi P<->X và P<->Y (KHÔNG ghép đôi X<->Y - hai máy đó chưa hề biết nhau).
+        const QString codePX = p.beginPairingSession();
+        x.connectWithCode(QHostAddress::LocalHost, p.listenPort(), codePX);
+        CHECK(waitUntil([&] { return storeP.find("xxxx-may-x") != nullptr && storeX.find("pppp-may-p") != nullptr; }));
+        const QString codePY = p.beginPairingSession();
+        y.connectWithCode(QHostAddress::LocalHost, p.listenPort(), codePY);
+        CHECK(waitUntil([&] { return storeP.find("yyyy-may-y") != nullptr && storeY.find("pppp-may-p") != nullptr; }));
+        CHECK(waitUntil([&] { return p.isPeerConnected("xxxx-may-x") && p.isPeerConnected("yyyy-may-y"); }, 8000));
+        CHECK(!x.isPeerConnected("yyyy-may-y") && !y.isPeerConnected("xxxx-may-x")); // chưa hề kết nối nhau
+
+        // Lưới: P(0,0) - X(0,1) kề P (phải của P); Y(1,1) kề X (dưới của X) - Y KHÔNG kề P (cách 2 ô).
+        QList<GridCell> grid;
+        grid.append(GridCell{"pppp-may-p", "May P", 0, 0, true});
+        grid.append(GridCell{"xxxx-may-x", "May X", 0, 1, false});
+        grid.append(GridCell{"yyyy-may-y", "May Y", 1, 1, false});
+
+        // Thiếu phiên sống (máy lạ trong lưới) -> từ chối, không gửi gì.
+        QList<GridCell> badGrid = grid;
+        badGrid.append(GridCell{"zzzz-khong-co", "May Z", 1, 0, false});
+        QString pushErr;
+        CHECK(!p.pushGridLayout(badGrid, &pushErr));
+        CHECK(!pushErr.isEmpty());
+
+        CHECK(p.pushGridLayout(grid, &err));
+        CHECK(p.lastKnownGrid().size() == 3);
+
+        // P tự áp dụng cục bộ ngay (X kề P ở phía Phải) - không cần đợi mạng.
+        {
+            const PairedPeer* px = storeP.find("xxxx-may-x");
+            CHECK(px != nullptr && px->side == ScreenSide::Right);
+        }
+
+        // X, Y nhận được GridLayoutPush (hiển thị giống nhau) VÀ tự ghép đôi trực tiếp qua GridNeighborIntroduce.
+        CHECK(waitUntil([&] { return x.lastKnownGrid().size() == 3 && y.lastKnownGrid().size() == 3; }));
+        CHECK(waitUntil([&] { return storeX.find("yyyy-may-y") != nullptr && storeY.find("xxxx-may-x") != nullptr; }));
+        {
+            const PairedPeer* xy = storeX.find("yyyy-may-y");
+            const PairedPeer* yx = storeY.find("xxxx-may-x");
+            CHECK(xy != nullptr && yx != nullptr);
+            CHECK(xy->longTermKey.size() == 32 && xy->longTermKey == yx->longTermKey); // CÙNG một khóa
+            CHECK(xy->side == ScreenSide::Bottom); // Y ở dưới X
+            CHECK(yx->side == ScreenSide::Top);    // X ở trên Y
+            const PairedPeer* xp = storeX.find("pppp-may-p");
+            CHECK(xp != nullptr && xp->side == ScreenSide::Left); // P ở trái X (chưa đổi, chỉ cập nhật ô liên quan)
+        }
+
+        // Tự kết nối thẳng với nhau (finalizePairing hẹn attemptReconnect ~300 ms sau) - KHÔNG qua P.
+        CHECK(waitUntil([&] { return x.isPeerConnected("yyyy-may-y") && y.isPeerConnected("xxxx-may-x"); }, 8000));
+
+        // Đã đủ để điều khiển thẳng X -> Y, không cần P làm trạm trung chuyển.
+        CHECK(x.requestControlForTesting("yyyy-may-y", ScreenSide::Bottom));
+        CHECK(waitUntil([&] { return y.currentRole() == ControlRole::BeingControlled; }));
+        CHECK(y.controlledEntrySideForTesting() == ScreenSide::Top);
+        if (InputHook* hookX = x.hookForTesting())
+        {
+            hookX->onRawKey(VK_LCONTROL, 29, true, false);
+            hookX->onRawKey(VK_LMENU, 56, true, false);
+            hookX->onRawKey(VK_HOME, 71, true, true);
+            CHECK(x.currentRole() == ControlRole::Idle);
+            hookX->onRawKey(VK_HOME, 71, false, true);
+            hookX->onRawKey(VK_LMENU, 56, false, false);
+            hookX->onRawKey(VK_LCONTROL, 29, false, false);
+        }
+        CHECK(waitUntil([&] { return y.currentRole() == ControlRole::Idle; }));
+
+        p.stop();
+        x.stop();
+        y.stop();
+        CHECK(!p.isRunning() && !x.isRunning() && !y.isRunning());
     }
 
     // ---- Hồi quy (tìm ra bởi connect_stress_tests): (1) hai máy CÙNG nhập mã cho nhau phải kết thúc với cùng

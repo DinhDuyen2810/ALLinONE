@@ -692,17 +692,17 @@ int main(int argc, char** argv)
             if (ProtocolMessage::fromBytes(junk, &m))
             {
                 ++accepted;
-                if (static_cast<int>(m.type) < 1 || static_cast<int>(m.type) > 14)
+                if (static_cast<int>(m.type) < 1 || static_cast<int>(m.type) > 16)
                     ++badType;
             }
         }
         CHECK(badType == 0);
         CHECK(accepted < 600); // byte ngẫu nhiên gần như không bao giờ là một thông điệp hợp lệ
 
-        // (b) Đột biến từ thông điệp HỢP LỆ của cả 14 loại: mọi kiểu cắt cụt đều bị từ chối; lật bit ngẫu
+        // (b) Đột biến từ thông điệp HỢP LỆ của cả 16 loại: mọi kiểu cắt cụt đều bị từ chối; lật bit ngẫu
         //     nhiên không crash và không cho ra loại ngoài enum; thừa byte bị từ chối.
         int truncatedAccepted = 0, extraAccepted = 0, flippedBadType = 0, roundTripBroken = 0;
-        for (int type = 1; type <= 14; ++type)
+        for (int type = 1; type <= 16; ++type)
         {
             ProtocolMessage m;
             m.type = static_cast<MessageType>(type);
@@ -710,6 +710,7 @@ int main(int argc, char** argv)
             m.textB = "peer-id-" + QString::number(type);
             m.longTermKey = randomBytes(32);
             m.nonce = randomBytes(32);
+            m.blob = randomBytes(20);
             m.intA = wildInt();
             m.intB = wildInt();
             m.flagA = type % 2 == 0;
@@ -718,7 +719,8 @@ int main(int argc, char** argv)
             ProtocolMessage back;
             if (!ProtocolMessage::fromBytes(good, &back) || back.type != m.type || back.textA != m.textA ||
                 back.textB != m.textB || back.longTermKey != m.longTermKey || back.nonce != m.nonce ||
-                back.intA != m.intA || back.intB != m.intB || back.flagA != m.flagA || back.flagB != m.flagB)
+                back.blob != m.blob || back.intA != m.intA || back.intB != m.intB || back.flagA != m.flagA ||
+                back.flagB != m.flagB)
                 ++roundTripBroken;
             for (int len = 0; len < good.size(); ++len)
                 if (ProtocolMessage::fromBytes(good.left(len), &back))
@@ -735,7 +737,7 @@ int main(int argc, char** argv)
                     mutated[pos] = static_cast<char>(mutated.at(pos) ^ (1 << g_rng.bounded(8)));
                 }
                 if (ProtocolMessage::fromBytes(mutated, &back) &&
-                    (static_cast<int>(back.type) < 1 || static_cast<int>(back.type) > 14))
+                    (static_cast<int>(back.type) < 1 || static_cast<int>(back.type) > 16))
                     ++flippedBadType;
             }
         }
@@ -756,11 +758,11 @@ int main(int argc, char** argv)
         {
             for (quint32 len : kHostileLengths)
             {
-                for (int field = 0; field < 4; ++field)
+                for (int field = 0; field < 5; ++field)
                 {
-                    // type | textA | textB | longTermKey | nonce : đặt độ dài bịa vào trường thứ 'field',
-                    // các trường trước nó rỗng hợp lệ (độ dài 0).
-                    QByteArray data(1, static_cast<char>(1 + round % 14));
+                    // type | textA | textB | longTermKey | nonce | blob : đặt độ dài bịa vào trường thứ
+                    // 'field', các trường trước nó rỗng hợp lệ (độ dài 0).
+                    QByteArray data(1, static_cast<char>(1 + round % 16));
                     for (int f = 0; f < field; ++f)
                         data += lengthPrefix(0);
                     data += lengthPrefix(len);

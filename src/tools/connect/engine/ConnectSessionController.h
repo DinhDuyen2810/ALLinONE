@@ -15,6 +15,7 @@
 #include "InputInjector.h"
 #include "LocalIdentityStore.h"
 #include "ProtocolMessage.h"
+#include "../model/GridLayout.h"
 #include "../model/PairedPeer.h"
 
 class InputHook;
@@ -147,6 +148,20 @@ public:
     ControlRole currentRole() const { return m_role; }
     QString activePeerName() const;
 
+    // ---- Lưới bố trí (tab "Lưới máy") ----
+    /// Lưới gần nhất mà máy này đã áp dụng - do CHÍNH máy này đẩy đi (pushGridLayout) hoặc nhận được từ một
+    /// máy khác đã đẩy (GridLayoutPush). Chỉ để hiển thị; rỗng nếu chưa từng đẩy/nhận lưới nào.
+    QList<GridCell> lastKnownGrid() const { return m_lastGrid; }
+    /// Đẩy một cách bố trí lưới mới tới MỌI máy có mặt trong 'cells' (trừ chính máy này) + áp dụng cục bộ
+    /// ngay. Điều kiện: máy này phải đã ghép đôi VÀ đang có phiên sống với MỌI máy khác trong danh sách -
+    /// giống hệt điều kiện hiện có của việc đặt 'side' bằng tay (setPeerSide), không cần máy này được đánh
+    /// dấu 'isMaster'. Với mỗi cặp ô LÁNG GIỀNG (hơn kém đúng 1 hàng hoặc cột) không phải chính máy này,
+    /// sinh một khóa dài hạn MỚI ngẫu nhiên và gửi riêng cho cả hai máy đó (GridNeighborIntroduce) để chúng
+    /// tự ghép đôi trực tiếp với nhau nếu chưa từng - cho phép điều khiển đa chặng xuyên qua chúng mà không
+    /// cần máy này làm trung gian suốt. KHÔNG tự hủy ghép đôi/hướng cũ nếu một máy bị bỏ ra khỏi lưới ở lần
+    /// đẩy sau - giới hạn đã biết của phiên bản đầu tiên.
+    bool pushGridLayout(const QList<GridCell>& cells, QString* error = nullptr);
+
     // ---- CHỈ dành cho bộ kiểm thử ----
     bool isHookActive() const;
     InputHook* hookForTesting() const { return m_hook; }
@@ -156,6 +171,16 @@ public:
     /// Tương đương việc bộ dò biên vừa thấy chuột chạm biên 'localSide' có máy peerId - đi đúng đường
     /// activateControlling() thật, chỉ bỏ qua khâu đọc vị trí chuột.
     bool requestControlForTesting(const QString& peerId, ScreenSide localSide);
+    /// Tương đương việc bộ dò biên (khi đang BeingControlled) vừa thấy con trỏ đi ngược ra lại đúng biên đã đi
+    /// vào - đi đúng đường onEdgeTimerTickBeingControlled() -> endBeingControlled(true), chỉ bỏ qua khâu đọc vị
+    /// trí chuột thật. false nếu không ở vai trò BeingControlled hoặc chưa từng ghi nhận biên đã đi vào.
+    bool simulateControlledReturnEdgeForTesting();
+    ScreenSide controlledEntrySideForTesting() const { return m_controlledEntrySide; }
+    /// Tương đương việc, khi đang BeingControlled và CHƯA relay (đang là "front", thật sự tiêm cục bộ), bộ
+    /// dò biên thấy con trỏ chạm biên 'localSide' có láng giềng peerId (KHÁC máy đang điều khiển ta) - đi
+    /// đúng đường onEdgeTimerTickBeingControlled() -> startRelayingTo(), chỉ bỏ qua khâu đọc vị trí chuột.
+    bool simulateRelayStartForTesting(const QString& peerId, ScreenSide localSide);
+    QString relayTargetPeerIdForTesting() const { return m_relayTargetPeerId; }
 
 signals:
     void pairingCodeGenerated(QString displayCode, int expirySeconds);
@@ -167,6 +192,7 @@ signals:
     void roleChanged();
     void peerConnectionChanged(QString peerId, bool connected);
     void logMessage(QString text);
+    void gridLayoutChanged();
 
 private:
     /// Cờ hủy của MỘT lần suy khóa ở luồng nền (mỗi lần một cờ mới - không dùng lại).
@@ -227,6 +253,8 @@ private:
     void onPeerAnnounced(const QString& id, const QString& name, const QHostAddress& addr, quint16 port, int version);
     void onPairingTimerTick();
     void onEdgeTimerTick();
+    void onEdgeTimerTickBeingControlled();
+    void buildNeighborSideMap(QSet<ScreenSide>* sides, QHash<int, QString>* sideToPeerId, const QString& excludePeerId) const;
     void onHousekeepingTick();
     void onClipboardChanged();
     void onReturnHotkey();
@@ -266,6 +294,10 @@ private:
     void handleEstablishedMessage(NetworkSession* session, const QString& peerId, const ProtocolMessage& msg);
     void handlePeerSessionLost(const QString& peerId);
 
+    // ---- Lưới bố trí ----
+    void handleGridLayoutPush(const ProtocolMessage& msg);
+    void handleGridNeighborIntroduce(const QString& fromPeerId, const ProtocolMessage& msg);
+
     NetworkSession* sessionFor(const QString& peerId) const;
     NetworkSession* pendingOutgoingTo(const QString& peerId) const;
     NetworkSession* openSessionToPeer(const PairedPeer& peer, const QHostAddress& address, quint16 port);
@@ -276,6 +308,8 @@ private:
     bool activateControlling(const QString& peerId, ScreenSide crossedSide, const QPoint& cursor, double fraction);
     void deactivateControlling(bool notifyPeer);
     void endBeingControlled(bool notifyPeer);
+    bool startRelayingTo(const QString& peerId, ScreenSide crossedSide, const QPoint& cursor, double fraction);
+    void stopRelayingLocally();
     void enforceHookInvariant();
     void forwardInput(const ProtocolMessage& msg);
     void applyRemoteEvent(const ProtocolMessage& msg);
@@ -337,6 +371,15 @@ private:
     QString m_activePeerId;
     ScreenSide m_activeSide{ScreenSide::None}; // biên của MÁY NÀY đã chạm (khi Controlling) - để đặt lại con trỏ lúc quay về
     QPoint m_activeCrossPoint;                 // vị trí con trỏ lúc chạm biên
+    // Biên đã đi VÀO lúc bắt đầu bị điều khiển (khi BeingControlled) - onEdgeTimerTickBeingControlled() tự trả
+    // quyền điều khiển khi con trỏ đi ngược ra lại đúng biên này, không bắt phải nhớ bấm Ctrl+Alt+Home.
+    ScreenSide m_controlledEntrySide{ScreenSide::None};
+    // Khi BeingControlled: rỗng = máy này đang thật sự là "front" (tiêm input cục bộ). Không rỗng = đang
+    // RELAY tiếp input nhận được sang máy khác (đa chặng: A điều khiển B, B relay tiếp sang C...) - máy này
+    // KHÔNG tiêm gì cả trong lúc đó, con trỏ đứng yên tại 'm_relayCrossPoint' trên biên 'm_relaySide'.
+    QString m_relayTargetPeerId;
+    ScreenSide m_relaySide{ScreenSide::None};
+    QPoint m_relayCrossPoint;
     bool m_edgeArmed{false};                   // con trỏ đã rời biên kể từ lần trao/nhận quyền gần nhất chưa
     qint64 m_edgeCooldownUntilMs{0};
 
@@ -351,4 +394,6 @@ private:
 
     QString m_lastClipboardText;
     bool m_applyingRemoteClipboard{false};
+
+    QList<GridCell> m_lastGrid;
 };

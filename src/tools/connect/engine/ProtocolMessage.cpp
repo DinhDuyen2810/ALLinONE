@@ -8,8 +8,8 @@ QByteArray ProtocolMessage::toBytes() const
     QByteArray out;
     QDataStream s(&out, QIODevice::WriteOnly);
     s.setVersion(QDataStream::Qt_6_0);
-    s << static_cast<quint8>(type) << textA << textB << longTermKey << nonce << qint32(intA) << qint32(intB) << flagA
-      << flagB;
+    s << static_cast<quint8>(type) << textA << textB << longTermKey << nonce << blob << qint32(intA) << qint32(intB)
+      << flagA << flagB;
     return out;
 }
 
@@ -23,13 +23,14 @@ bool ProtocolMessage::fromBytes(const QByteArray& data, ProtocolMessage* out)
 
     quint8 rawType = 0;
     qint32 ia = 0, ib = 0;
-    s >> rawType >> out->textA >> out->textB >> out->longTermKey >> out->nonce >> ia >> ib >> out->flagA >> out->flagB;
+    s >> rawType >> out->textA >> out->textB >> out->longTermKey >> out->nonce >> out->blob >> ia >> ib >> out->flagA >>
+        out->flagB;
 
     if (s.status() != QDataStream::Ok)
         return false;
     if (!s.atEnd())
         return false; // thừa dữ liệu phía sau - không phải thông điệp do bản này tạo ra
-    if (rawType < static_cast<quint8>(MessageType::PairRequest) || rawType > static_cast<quint8>(MessageType::SessionConfirm))
+    if (rawType < static_cast<quint8>(MessageType::PairRequest) || rawType > static_cast<quint8>(MessageType::GridNeighborIntroduce))
         return false;
 
     out->type = static_cast<MessageType>(rawType);

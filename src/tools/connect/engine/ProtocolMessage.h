@@ -24,6 +24,10 @@ enum class MessageType : quint8
     Goodbye = 12,      // bên gửi chủ động đóng phiên (dừng Connect Together)
     SessionHelloAck = 13, // bước 2 bắt tay phiên (khóa dài hạn): nonce bên mở kết nối (lặp lại) + nonce bên nhận
     SessionConfirm = 14,  // bước 3/4: câu đầu tiên mã hóa bằng KHÓA PHIÊN - giải mã được mới coi là đã xác thực
+    // Lưới bố trí (từ phiên bản giao thức 3, xem GridLayout.h): máy chủ (master - chỉ là NHÃN hiển thị, ai
+    // cũng gửi được, không cấp quyền gì) gửi tới MỌI máy có mặt trong lưới khi người dùng bấm "Đồng bộ lưới".
+    GridLayoutPush = 15,        // blob = GridLayoutCodec::encodeCells() - toàn bộ lưới, để hiển thị GIỐNG NHAU
+    GridNeighborIntroduce = 16, // textA/textB = tên/id láng giềng MỚI; intA = hướng (ScreenSide); blob = GridLayoutCodec::encodeIntroduction()
 };
 
 struct ProtocolMessage
@@ -35,6 +39,7 @@ struct ProtocolMessage
     QString textB;      // PairRequest/PairAccept/SessionHello/SessionHelloAck/SessionConfirm: id của máy gửi
     QByteArray longTermKey; // PairAccept: khóa dài hạn mới (32 byte)
     QByteArray nonce;       // SessionHello: nonceI (16 byte); SessionHelloAck: nonceI || nonceR (32 byte)
+    QByteArray blob;        // GridLayoutPush/GridNeighborIntroduce: xem GridLayout.h
 
     int intA{0};  // MouseMove: dx; MouseButton: mã nút; KeyEvent: virtual-key code; ControlHandoff: side (int ScreenSide) mà máy nhận đi vào;
                   // PairRequest/PairAccept/SessionHello/SessionHelloAck: phiên bản giao thức (ConnectProtocol::kVersion)
@@ -59,7 +64,7 @@ struct ProtocolMessage
  */
 namespace ConnectProtocol
 {
-constexpr int kVersion = 2;
+constexpr int kVersion = 3; // 3: thêm GridLayoutPush/GridNeighborIntroduce + trường ProtocolMessage::blob
 constexpr int kNonceBytes = 16;      // nonce bắt tay của mỗi bên
 constexpr int kMaxIdChars = 64;
 constexpr int kMaxNameChars = 64;

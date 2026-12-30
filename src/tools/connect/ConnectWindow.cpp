@@ -1,6 +1,7 @@
 #include "ConnectWindow.h"
 
 #include "ConnectUiStyle.h"
+#include "GridTab.h"
 #include "PairingTab.h"
 #include "PeersTab.h"
 #include "core/IconHelper.h"
@@ -112,8 +113,10 @@ void ConnectWindow::buildUi()
     m_tabs = new QTabWidget(this);
     m_pairingTab = new PairingTab(m_controller, this);
     m_peersTab = new PeersTab(m_controller, this);
+    m_gridTab = new GridTab(m_controller, this);
     m_tabs->addTab(m_pairingTab, "🔑  Ghép đôi");
     m_tabs->addTab(m_peersTab, "💻  Máy đã ghép đôi");
+    m_tabs->addTab(m_gridTab, "🔲  Lưới máy");
     root->addWidget(m_tabs, 1);
 
     auto* logLabel = new QLabel("NHẬT KÝ", this);

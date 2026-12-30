@@ -1503,6 +1503,15 @@ void ConnectSessionController::handleEstablishedMessage(NetworkSession* session,
         {
             if (msg.intA == static_cast<int>(ScreenSide::None))
             {
+                // Máy đang RELAY tiếp quyền điều khiển qua nó (m_relayTargetPeerId) trả lại: tự làm "front"
+                // trở lại (resume tiêm cục bộ) - KHÔNG đổi role, máy này vẫn đang BeingControlled bởi
+                // m_activePeerId như trước lúc bắt đầu relay. Xét TRƯỚC vì peerId này khác m_activePeerId.
+                if (!m_relayTargetPeerId.isEmpty() && m_relayTargetPeerId == peerId)
+                {
+                    stopRelayingLocally();
+                    emit logMessage("✓ " + peerDisplayName(peerId) + " đã trả lại quyền điều khiển - máy này tiếp tục chuyển tiếp.");
+                    break;
+                }
                 // "Thôi điều khiển": chỉ có nghĩa khi đến từ ĐÚNG máy đang trong quan hệ điều khiển với ta -
                 // máy đang điều khiển ta trả quyền, hoặc máy ta đang điều khiển từ chối/đuổi ta ra.
                 if (m_activePeerId != peerId)
@@ -1536,13 +1545,23 @@ void ConnectSessionController::handleEstablishedMessage(NetworkSession* session,
             const double frac = qBound(0, msg.intB, 1000) / 1000.0;
             const QPoint entry = EdgeDetector::entryPoint(localVirtualBounds(), side, frac);
             m_injector->moveAbsolute(entry.x(), entry.y());
+            // Nhớ đã đi vào từ biên nào - onEdgeTimerTick dùng để tự trả quyền khi con trỏ đi ngược ra lại
+            // đúng biên đó (xem phần "BeingControlled" của onEdgeTimerTick), không bắt người dùng phải nhớ
+            // bấm Ctrl+Alt+Home mới quay lại được.
+            m_controlledEntrySide = side;
             if (!sameController)
             {
                 m_injectedKeysDown.clear();
                 m_injectedButtonsDown.clear();
+                // Bắt con trỏ phải được thấy RỜI biên trước đã mới cho tự trả quyền - entryPoint() đã lùi vài
+                // pixel vào trong nên nhịp dò kế tiếp sẽ thấy "chưa chạm biên" và tự đặt armed=true, nhưng đặt
+                // tường minh ở đây (+ cooldown) để không phụ thuộc thứ tự thực thi giữa hai nhánh.
+                m_edgeArmed = false;
+                m_edgeCooldownUntilMs = nowMs() + kEdgeCooldownMs;
                 setRole(ControlRole::BeingControlled, peerId);
                 emit logMessage("🖱 " + peerDisplayName(peerId) +
-                                " đang điều khiển máy này (Ctrl+Alt+Home trên máy nào cũng trả lại quyền điều khiển).");
+                                " đang điều khiển máy này (đưa chuột ngược lại đúng biên vừa vào, hoặc Ctrl+Alt+Home "
+                                "trên máy nào cũng được, để trả lại quyền điều khiển).");
             }
             break;
         }
@@ -1551,9 +1570,22 @@ void ConnectSessionController::handleEstablishedMessage(NetworkSession* session,
         case MessageType::MouseButton:
         case MessageType::MouseWheel:
         case MessageType::KeyEvent:
-            // Chỉ máy ĐANG điều khiển ta mới được tiêm input - không phải bất kỳ phiên nào giải mã được.
+            // Chỉ máy ĐANG điều khiển ta mới được gửi input - không phải bất kỳ phiên nào giải mã được.
             if (m_role == ControlRole::BeingControlled && m_activePeerId == peerId)
-                applyRemoteEvent(msg);
+            {
+                // Đang RELAY tiếp sang máy khác (con trỏ đã "đi" khỏi màn hình này, sang màn hình máy đó) -
+                // chuyển tiếp NGUYÊN VẸN thông điệp, KHÔNG tiêm cục bộ nữa. Máy relay chỉ là một chặng giữa
+                // đường, không còn là nơi input thật sự áp dụng.
+                if (!m_relayTargetPeerId.isEmpty())
+                {
+                    if (NetworkSession* relaySession = sessionFor(m_relayTargetPeerId))
+                        relaySession->sendMessage(msg);
+                }
+                else
+                {
+                    applyRemoteEvent(msg);
+                }
+            }
             break;
 
         case MessageType::ClipboardText:
@@ -1583,6 +1615,14 @@ void ConnectSessionController::handleEstablishedMessage(NetworkSession* session,
             dropLink(session);
             break;
 
+        case MessageType::GridLayoutPush:
+            handleGridLayoutPush(msg);
+            break;
+
+        case MessageType::GridNeighborIntroduce:
+            handleGridNeighborIntroduce(peerId, msg);
+            break;
+
         default:
             // Thông điệp ghép đôi/bắt tay trên một phiên đã xác thực: không có lý do chính đáng nào.
             protocolViolation(session, "loại thông điệp không dành cho phiên đã kết nối");
@@ -1592,6 +1632,14 @@ void ConnectSessionController::handleEstablishedMessage(NetworkSession* session,
 
 void ConnectSessionController::handlePeerSessionLost(const QString& peerId)
 {
+    // Máy đang RELAY tiếp quyền điều khiển qua nó vừa rớt kết nối: tự làm "front" trở lại, KHÔNG đổi role -
+    // máy này vẫn đang BeingControlled bởi m_activePeerId như trước lúc bắt đầu relay.
+    if (!m_relayTargetPeerId.isEmpty() && m_relayTargetPeerId == peerId)
+    {
+        emit logMessage("⚠ Mất kết nối với " + peerDisplayName(peerId) + " trong lúc đang chuyển tiếp điều khiển - máy này tiếp tục chuyển tiếp.");
+        stopRelayingLocally();
+    }
+
     if (m_activePeerId != peerId)
         return;
 
@@ -1606,6 +1654,53 @@ void ConnectSessionController::handlePeerSessionLost(const QString& peerId)
     {
         endBeingControlled(false);
     }
+}
+
+void ConnectSessionController::handleGridLayoutPush(const ProtocolMessage& msg)
+{
+    bool ok = false;
+    const QList<GridCell> cells = GridLayoutCodec::decodeCells(msg.blob, &ok);
+    if (!ok)
+        return; // dữ liệu hỏng/vượt trần - chỉ ảnh hưởng hiển thị, không gây hại gì khi bỏ qua
+    m_lastGrid = cells;
+    emit gridLayoutChanged();
+}
+
+void ConnectSessionController::handleGridNeighborIntroduce(const QString& fromPeerId, const ProtocolMessage& msg)
+{
+    if (msg.intA < static_cast<int>(ScreenSide::Left) || msg.intA > static_cast<int>(ScreenSide::Bottom))
+        return; // hướng không hợp lệ - bỏ qua
+    const ScreenSide side = static_cast<ScreenSide>(msg.intA);
+    const QString neighborId = msg.textB;
+    if (neighborId.isEmpty() || neighborId == m_identity.id)
+        return;
+
+    bool ok = false;
+    const GridIntroduction intro = GridLayoutCodec::decodeIntroduction(msg.blob, &ok);
+    if (!ok)
+        return;
+
+    if (intro.key.isEmpty())
+    {
+        // Không kèm khóa mới: láng giềng PHẢI đã là một peer đã ghép đôi trực tiếp với máy này từ trước -
+        // chỉ xếp lại hướng theo lưới vừa nhận, KHÔNG tự tạo ghép đôi mới từ dữ liệu chưa xác thực trực tiếp.
+        if (store().find(neighborId))
+            setPeerSide(neighborId, side);
+        else
+            emit logMessage("⚠ " + peerDisplayName(fromPeerId) + " báo láng giềng " +
+                             ConnectProtocol::sanitizeMachineName(msg.textA) +
+                             " nhưng máy này chưa từng ghép đôi trực tiếp với máy đó - bỏ qua.");
+        return;
+    }
+
+    if (intro.key.size() != 32 || intro.address.isEmpty())
+        return; // đã được decodeIntroduction kiểm; phòng hờ thêm địa chỉ rỗng
+
+    // Khóa dài hạn MỚI do máy đẩy lưới sinh ra, gửi CÙNG một khóa cho cả hai đầu qua kênh đã mã hóa riêng
+    // với từng máy - tự ghép đôi trực tiếp với láng giềng (có thể trước đó CHƯA từng ghép đôi với nhau).
+    finalizePairing(neighborId, ConnectProtocol::sanitizeMachineName(msg.textA), QHostAddress(intro.address),
+                    intro.port, intro.key);
+    setPeerSide(neighborId, side);
 }
 
 void ConnectSessionController::applyRemoteEvent(const ProtocolMessage& msg)
@@ -1694,20 +1789,21 @@ void ConnectSessionController::onEdgeTimerTick()
 {
     enforceHookInvariant();
 
-    if (!m_running || m_role != ControlRole::Idle || !m_hook || !m_hook->isInstalled())
+    if (!m_running || !m_hook || !m_hook->isInstalled())
+        return;
+
+    if (m_role == ControlRole::BeingControlled)
+    {
+        onEdgeTimerTickBeingControlled();
+        return;
+    }
+
+    if (m_role != ControlRole::Idle)
         return;
 
     QSet<ScreenSide> sidesWithNeighbor;
     QHash<int, QString> sideToPeerId;
-    const QList<PairedPeer> peers = store().peers();
-    for (const PairedPeer& p : peers)
-    {
-        if (p.side != ScreenSide::None && sessionFor(p.id))
-        {
-            sidesWithNeighbor.insert(p.side);
-            sideToPeerId[static_cast<int>(p.side)] = p.id;
-        }
-    }
+    buildNeighborSideMap(&sidesWithNeighbor, &sideToPeerId, QString());
     if (sidesWithNeighbor.isEmpty())
     {
         m_edgeArmed = false; // khi có láng giềng trở lại, con trỏ phải được thấy RỜI biên trước đã
@@ -1735,6 +1831,114 @@ void ConnectSessionController::onEdgeTimerTick()
     const QString peerId = sideToPeerId.value(static_cast<int>(crossed));
     const double frac = EdgeDetector::normalizedPositionAlongEdge(cursor, bounds, crossed);
     activateControlling(peerId, crossed, cursor, frac);
+}
+
+void ConnectSessionController::buildNeighborSideMap(QSet<ScreenSide>* sides, QHash<int, QString>* sideToPeerId,
+                                                     const QString& excludePeerId) const
+{
+    const QList<PairedPeer> peers = store().peers();
+    for (const PairedPeer& p : peers)
+    {
+        if (p.id == excludePeerId)
+            continue;
+        if (p.side != ScreenSide::None && sessionFor(p.id))
+        {
+            sides->insert(p.side);
+            (*sideToPeerId)[static_cast<int>(p.side)] = p.id;
+        }
+    }
+}
+
+void ConnectSessionController::onEdgeTimerTickBeingControlled()
+{
+    // Đang RELAY tiếp quyền điều khiển sang một máy khác (m_relayTargetPeerId): con trỏ máy này đứng yên
+    // (không còn được tiêm vào nữa, máy đó mới là nơi tiêm) nên không có biên nào để tự dò ở ĐÂY - máy đang
+    // relay tới sẽ tự báo (ControlHandoff None) khi nào trả lại, xem handleEstablishedMessage().
+    if (!m_relayTargetPeerId.isEmpty())
+        return;
+    if (m_controlledEntrySide == ScreenSide::None)
+        return;
+
+    // Biên đã đi VÀO (m_controlledEntrySide) vẫn có nghĩa "trả quyền về máy đang điều khiển ta"; các biên
+    // KHÁC có láng giềng đã ghép đôi + đang kết nối (trừ chính máy đang điều khiển ta) có nghĩa "đi tiếp
+    // sang máy đó" - RELAY, không đổi vai trò cục bộ, chỉ đổi nơi input được tiêm vào thật sự.
+    QSet<ScreenSide> sides;
+    QHash<int, QString> sideToPeerId;
+    buildNeighborSideMap(&sides, &sideToPeerId, m_activePeerId);
+    sides.insert(m_controlledEntrySide);
+    sideToPeerId[static_cast<int>(m_controlledEntrySide)] = m_activePeerId;
+
+    const QRect bounds = localVirtualBounds();
+    const QPoint cursor = InputInjector::currentCursorPos();
+    const ScreenSide crossed = EdgeDetector::detectCrossing(cursor, bounds, sides);
+    if (crossed == ScreenSide::None)
+    {
+        m_edgeArmed = true;
+        return;
+    }
+    if (!m_edgeArmed || nowMs() < m_edgeCooldownUntilMs)
+        return;
+    if (InputInjector::anyMouseButtonDown())
+        return;
+
+    if (crossed == m_controlledEntrySide)
+    {
+        endBeingControlled(true);
+        return;
+    }
+    const QString peerId = sideToPeerId.value(static_cast<int>(crossed));
+    const double frac = EdgeDetector::normalizedPositionAlongEdge(cursor, bounds, crossed);
+    startRelayingTo(peerId, crossed, cursor, frac);
+}
+
+bool ConnectSessionController::startRelayingTo(const QString& peerId, ScreenSide crossedSide, const QPoint& cursor,
+                                               double fraction)
+{
+    NetworkSession* session = sessionFor(peerId);
+    if (!session || m_role != ControlRole::BeingControlled || !m_relayTargetPeerId.isEmpty() ||
+        peerId == m_activePeerId || crossedSide == ScreenSide::None)
+        return false;
+
+    ProtocolMessage handoff;
+    handoff.type = MessageType::ControlHandoff;
+    handoff.intA = static_cast<int>(oppositeSide(crossedSide)); // máy kia đi vào từ phía đối diện
+    handoff.intB = static_cast<int>(qBound(0.0, fraction, 1.0) * 1000);
+    if (!session->sendMessage(handoff))
+        return false; // không gửi được lệnh relay thì KHÔNG dừng tiêm cục bộ
+    if (sessionFor(peerId) != session)
+        return false; // gửi lỗi đã làm rớt phiên ngay trong lời gọi trên
+
+    // Từ đây máy này không còn tiêm input cục bộ nữa (relay thay vì applyRemoteEvent) - nhả hết phím/nút
+    // đang "giữ" do máy đang điều khiển ta ra lệnh trước đó, kẻo kẹt phím trên chính máy này (máy nhận relay
+    // sẽ tự tiêm lại từ các sự kiện ĐẾN SAU, không có "lịch sử" các phím đã giữ từ trước).
+    releaseInjectedInput();
+    m_relayTargetPeerId = peerId;
+    m_relaySide = crossedSide;
+    m_relayCrossPoint = cursor;
+    m_edgeArmed = false;
+    m_edgeCooldownUntilMs = nowMs() + kEdgeCooldownMs;
+    emit logMessage("➡ Đang chuyển tiếp điều khiển sang " + peerDisplayName(peerId) + ".");
+    return true;
+}
+
+void ConnectSessionController::stopRelayingLocally()
+{
+    if (m_relayTargetPeerId.isEmpty())
+        return;
+    const ScreenSide side = m_relaySide;
+    const QPoint crossPoint = m_relayCrossPoint;
+    m_relayTargetPeerId.clear();
+    m_relaySide = ScreenSide::None;
+
+    // Con trỏ đứng yên suốt lúc relay (không hề bị tiêm) - lùi nó vào trong đúng biên đã relay đi, y hệt
+    // cách deactivateControlling() làm khi lấy lại quyền điều khiển từ một máy trực tiếp.
+    if (side != ScreenSide::None && m_injector)
+    {
+        const QPoint back = EdgeDetector::returnPoint(localVirtualBounds(), side, crossPoint, kReturnInsetPx);
+        m_injector->moveAbsolute(back.x(), back.y());
+    }
+    m_edgeArmed = false;
+    m_edgeCooldownUntilMs = nowMs() + kEdgeCooldownMs;
 }
 
 bool ConnectSessionController::activateControlling(const QString& peerId, ScreenSide crossedSide, const QPoint& cursor,
@@ -1860,8 +2064,24 @@ void ConnectSessionController::endBeingControlled(bool notifyPeer)
     if (m_role != ControlRole::BeingControlled)
         return;
 
+    // Đang relay tiếp quyền điều khiển cho máy khác: phải báo nó biết "hết luôn" trước, không thì nó cứ
+    // tưởng vẫn đang bị điều khiển (không ai nói lại) - kẹt input ở đó vĩnh viễn.
+    if (!m_relayTargetPeerId.isEmpty())
+    {
+        if (NetworkSession* relaySession = sessionFor(m_relayTargetPeerId))
+        {
+            ProtocolMessage back;
+            back.type = MessageType::ControlHandoff;
+            back.intA = static_cast<int>(ScreenSide::None);
+            relaySession->sendMessage(back);
+        }
+        m_relayTargetPeerId.clear();
+        m_relaySide = ScreenSide::None;
+    }
+
     const QString peerId = m_activePeerId;
     releaseInjectedInput();
+    m_controlledEntrySide = ScreenSide::None;
     m_edgeArmed = false;
     m_edgeCooldownUntilMs = nowMs() + kEdgeCooldownMs;
     setRole(ControlRole::Idle, QString());
@@ -1956,6 +2176,24 @@ bool ConnectSessionController::requestControlForTesting(const QString& peerId, S
     const QRect bounds = localVirtualBounds();
     const QPoint cursor = EdgeDetector::entryPoint(bounds, localSide, 0.5);
     return activateControlling(peerId, localSide, cursor, 0.5);
+}
+
+bool ConnectSessionController::simulateControlledReturnEdgeForTesting()
+{
+    if (!m_running || m_role != ControlRole::BeingControlled || m_controlledEntrySide == ScreenSide::None)
+        return false;
+    endBeingControlled(true);
+    return true;
+}
+
+bool ConnectSessionController::simulateRelayStartForTesting(const QString& peerId, ScreenSide localSide)
+{
+    if (!m_running || m_role != ControlRole::BeingControlled || !m_relayTargetPeerId.isEmpty() ||
+        peerId == m_activePeerId || localSide == m_controlledEntrySide || localSide == ScreenSide::None)
+        return false;
+    const QRect bounds = localVirtualBounds();
+    const QPoint cursor = EdgeDetector::entryPoint(bounds, localSide, 0.5);
+    return startRelayingTo(peerId, localSide, cursor, 0.5);
 }
 
 // ------------------------------------------------------------------ Việc định kỳ
@@ -2216,6 +2454,127 @@ void ConnectSessionController::forgetPeer(const QString& peerId)
     const bool saved = store().remove(peerId);
     emit pairedPeersChanged();
     reportStoreSaveResult(saved, "quên máy " + name);
+}
+
+bool ConnectSessionController::pushGridLayout(const QList<GridCell>& cells, QString* error)
+{
+    const QString selfId = m_identity.id;
+
+    // Điều kiện: phải đang có phiên SỐNG tới mọi máy khác có mặt trong lưới - giống hệt điều kiện hiện có
+    // của setPeerSide(), không cần/không liên quan tới cờ 'isMaster' của bất kỳ ô nào.
+    for (const GridCell& c : cells)
+    {
+        if (c.id.isEmpty() || c.id == selfId)
+            continue;
+        if (!sessionFor(c.id))
+        {
+            if (error) *error = "Chưa có kết nối sống tới " + peerDisplayName(c.id) + " - không thể đồng bộ lưới.";
+            return false;
+        }
+    }
+
+    // Cạnh của 'from' chạm 'to' (hơn kém đúng 1 hàng HOẶC 1 cột, không phải cả hai) - None = không kề nhau.
+    auto sideBetween = [](const GridCell& from, const GridCell& to) -> ScreenSide {
+        if (to.row == from.row - 1 && to.col == from.col) return ScreenSide::Top;
+        if (to.row == from.row + 1 && to.col == from.col) return ScreenSide::Bottom;
+        if (to.col == from.col - 1 && to.row == from.row) return ScreenSide::Left;
+        if (to.col == from.col + 1 && to.row == from.row) return ScreenSide::Right;
+        return ScreenSide::None;
+    };
+
+    const QByteArray cellsBlob = GridLayoutCodec::encodeCells(cells);
+    for (const GridCell& x : cells)
+    {
+        if (x.id.isEmpty() || x.id == selfId)
+            continue;
+        if (NetworkSession* xSession = sessionFor(x.id))
+        {
+            ProtocolMessage push;
+            push.type = MessageType::GridLayoutPush;
+            push.blob = cellsBlob;
+            xSession->sendMessage(push);
+        }
+    }
+
+    // Từng cặp ô LÁNG GIỀNG, mỗi cặp xét đúng MỘT lần (i < j) - sinh một khóa dùng CHUNG cho cả hai đầu
+    // khi cần ghép đôi mới, không phải hai khóa khác nhau.
+    for (int i = 0; i < cells.size(); ++i)
+    {
+        for (int j = i + 1; j < cells.size(); ++j)
+        {
+            const GridCell& a = cells[i];
+            const GridCell& b = cells[j];
+            if (a.id.isEmpty() || b.id.isEmpty())
+                continue;
+            const ScreenSide sideAtoB = sideBetween(a, b); // phía của A hướng về B
+            if (sideAtoB == ScreenSide::None)
+                continue; // không kề nhau trong lưới
+
+            const bool aIsSelf = a.id == selfId;
+            const bool bIsSelf = b.id == selfId;
+            if (aIsSelf && bIsSelf)
+                continue; // không thể xảy ra (một id không xuất hiện hai lần trong lưới)
+
+            if (aIsSelf || bIsSelf)
+            {
+                // Một trong hai chính là máy này: áp dụng cục bộ NGAY (không cần đợi mạng), đồng thời báo
+                // cho máy kia biết máy này ở phía nào của NÓ - không có bước này thì chỉ máy này biết, máy
+                // kia không bao giờ tự xếp hướng theo máy này được. Không cần khóa mới: máy kia chắc chắn
+                // đã ghép đôi trực tiếp với máy này từ trước (điều kiện tiên quyết của pushGridLayout()).
+                const GridCell& other = aIsSelf ? b : a;
+                // sideAtoB luôn là hướng từ A sang B; quy về "hướng từ máy kia (other) tới máy này (self)".
+                const ScreenSide sideOfSelfFromOther = aIsSelf ? oppositeSide(sideAtoB) : sideAtoB;
+                setPeerSide(other.id, oppositeSide(sideOfSelfFromOther)); // 'other' ở phía này của máy này
+
+                if (NetworkSession* otherSession = sessionFor(other.id))
+                {
+                    ProtocolMessage intro;
+                    intro.type = MessageType::GridNeighborIntroduce;
+                    intro.textA = m_identity.machineName;
+                    intro.textB = selfId;
+                    intro.intA = static_cast<int>(sideOfSelfFromOther);
+                    intro.blob = GridLayoutCodec::encodeIntroduction(GridIntroduction{});
+                    otherSession->sendMessage(intro);
+                }
+                continue;
+            }
+
+            // Cả hai đều là máy KHÁC máy này: sinh khóa MỚI dùng chung, giới thiệu cho cả hai đầu để chúng
+            // tự ghép đôi trực tiếp - kể cả khi trước đó đã từng ghép đôi (ghi đè khóa cũ, giới hạn đã biết
+            // của bản đầu tiên: mỗi lần đẩy lưới làm hai máy kề nhau phải bắt tay lại).
+            const PairedPeer* ap = store().find(a.id);
+            const PairedPeer* bp = store().find(b.id);
+            if (!ap || !bp)
+                continue; // đã kiểm có phiên sống ở trên - không nên xảy ra, phòng hờ
+            const QByteArray key = CryptoSession::randomBytes(32);
+
+            if (NetworkSession* aSession = sessionFor(a.id))
+            {
+                ProtocolMessage introForA;
+                introForA.type = MessageType::GridNeighborIntroduce;
+                introForA.textA = b.machineName;
+                introForA.textB = b.id;
+                introForA.intA = static_cast<int>(sideAtoB);
+                introForA.blob = GridLayoutCodec::encodeIntroduction(GridIntroduction{bp->lastAddress, bp->lastPort, key});
+                aSession->sendMessage(introForA);
+            }
+            if (NetworkSession* bSession = sessionFor(b.id))
+            {
+                ProtocolMessage introForB;
+                introForB.type = MessageType::GridNeighborIntroduce;
+                introForB.textA = a.machineName;
+                introForB.textB = a.id;
+                introForB.intA = static_cast<int>(oppositeSide(sideAtoB));
+                introForB.blob = GridLayoutCodec::encodeIntroduction(GridIntroduction{ap->lastAddress, ap->lastPort, key});
+                bSession->sendMessage(introForB);
+            }
+        }
+    }
+
+    m_lastGrid = cells;
+    emit gridLayoutChanged();
+    emit logMessage("✓ Đã đẩy lưới bố trí (" + QString::number(cells.size()) + " máy) tới các máy liên quan.");
+    return true;
 }
 
 QList<DiscoveredPeer> ConnectSessionController::discoveredPeers() const

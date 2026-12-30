@@ -11,7 +11,9 @@
 
 #include "core/AppPaths.h"
 #include "tools/connect/ConnectWindow.h"
+#include "tools/connect/GridTab.h"
 #include <QCheckBox>
+#include <QPushButton>
 #include "tools/connect/engine/ConnectSessionController.h"
 
 static int g_fail = 0, g_pass = 0;
@@ -39,13 +41,31 @@ int main(int argc, char** argv)
     CHECK(true); // tới được đây tức là không crash
 
     auto* tabs = win.findChild<QTabWidget*>();
-    CHECK(tabs != nullptr && tabs->count() == 2);
+    CHECK(tabs != nullptr && tabs->count() == 3);
     if (tabs)
     {
-        tabs->setCurrentIndex(1);
-        app.processEvents();
+        for (int i = 1; i < tabs->count(); ++i)
+        {
+            tabs->setCurrentIndex(i);
+            app.processEvents();
+        }
         tabs->setCurrentIndex(0);
         app.processEvents();
+    }
+
+    // Tab "Lưới máy" (v1.38.0): không có máy nào ghép đôi trong môi trường kiểm thử này, nên chỉ kiểm
+    // không crash + đẩy lưới chỉ-có-chính-mình (luôn hợp lệ, không cần phiên tới ai) qua đúng nút bấm thật.
+    auto* gridTab = win.findChild<GridTab*>();
+    CHECK(gridTab != nullptr);
+    if (gridTab)
+    {
+        auto* applyBtn = gridTab->findChild<QPushButton*>();
+        CHECK(applyBtn != nullptr);
+        if (applyBtn)
+        {
+            applyBtn->click();
+            app.processEvents();
+        }
     }
 
     // Đóng cửa sổ dừng controller; MỞ LẠI phải chạy lại (cửa sổ được ConnectTool tái dùng, không tạo mới -
@@ -75,8 +95,8 @@ int main(int argc, char** argv)
     if (qEnvironmentVariableIsSet("CONNECT_UI_SHOTS"))
     {
         const QString dir = qEnvironmentVariable("CONNECT_UI_SHOTS");
-        const char* names[] = {"pairing", "peers"};
-        for (int i = 0; i < 2 && tabs; ++i)
+        const char* names[] = {"pairing", "peers", "grid"};
+        for (int i = 0; i < 3 && tabs; ++i)
         {
             tabs->setCurrentIndex(i);
             for (int k = 0; k < 10; ++k)

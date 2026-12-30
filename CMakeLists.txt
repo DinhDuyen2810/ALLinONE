@@ -213,6 +213,8 @@ add_library(connect_core STATIC
     src/tools/connect/model/ScreenSide.h
     src/tools/connect/model/PeerInfo.h
     src/tools/connect/model/PairedPeer.h
+    src/tools/connect/model/GridLayout.h
+    src/tools/connect/model/GridLayout.cpp
     src/tools/connect/engine/PairingCode.h
     src/tools/connect/engine/PairingCode.cpp
     src/tools/connect/engine/ProtocolMessage.h
@@ -254,6 +256,8 @@ add_library(connect_ui STATIC
     src/tools/connect/PairingTab.cpp
     src/tools/connect/PeersTab.h
     src/tools/connect/PeersTab.cpp
+    src/tools/connect/GridTab.h
+    src/tools/connect/GridTab.cpp
     src/tools/connect/ConnectWindow.h
     src/tools/connect/ConnectWindow.cpp
 )
