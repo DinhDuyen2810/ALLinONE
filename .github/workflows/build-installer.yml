@@ -87,6 +87,14 @@ jobs:
       - name: Biên dịch
         run: cmake --build build
 
+      - name: Chạy test lõi tự cập nhật
+        shell: pwsh
+        run: |
+          cmake --build build --target update_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\update_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Đóng gói Qt DLLs (windeployqt)
         shell: pwsh
         run: |

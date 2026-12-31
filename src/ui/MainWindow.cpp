@@ -15,6 +15,8 @@
 #include "ui/widgets/ItemHoverCursor.h"
 #include <QApplication>
 #include <QDesktopServices>
+#include <QUrl>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QSplitter>
@@ -405,6 +407,9 @@ void MainWindow::onUpdateAvailable(UpdateInfo info)
     box.setIcon(QMessageBox::Information);
     box.setText(QString("Đã có bản mới One for ALL v%1%2 (đang dùng v%3).")
                     .arg(info.version, sizeText, APP_VERSION));
+    if (UpdateInstallerInternal::smartAppControlEnforced())
+        box.setInformativeText("Máy đang bật Smart App Control: trình cài đặt chưa có chữ ký số nên có thể bị "
+                               "Windows chặn sau khi tải xong.");
     if (!info.releaseNotes.trimmed().isEmpty())
         box.setDetailedText(info.releaseNotes);
     QPushButton* updateBtn = box.addButton("Cập nhật ngay", QMessageBox::AcceptRole);
@@ -449,7 +454,14 @@ void MainWindow::onUpdateAvailable(UpdateInfo info)
     connect(m_updateInstaller, &UpdateInstaller::downloadFailed, this, [this, progress](QString error) {
         progress->close();
         progress->deleteLater();
-        QMessageBox::warning(this, "Cập nhật thất bại", error);
+        QMessageBox box(QMessageBox::Warning, "Cập nhật thất bại", error, QMessageBox::Ok, this);
+        box.setTextInteractionFlags(Qt::TextSelectableByMouse);
+        const QString installer = m_updateInstaller ? m_updateInstaller->unlaunchedInstallerPath() : QString();
+        QPushButton* openFolder =
+            installer.isEmpty() ? nullptr : box.addButton("Mở thư mục tệp cài", QMessageBox::ActionRole);
+        box.exec();
+        if (openFolder && box.clickedButton() == openFolder)
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(installer).absolutePath()));
     });
     connect(m_updateInstaller, &UpdateInstaller::aboutToRestart, this, [progress]() {
         // Trước đây đóng hộp thoại và thoát NGAY LẬP TỨC - không có gì báo cho người dùng biết ứng dụng

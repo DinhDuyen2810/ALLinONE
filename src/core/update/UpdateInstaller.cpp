@@ -20,10 +20,14 @@
 #ifdef Q_OS_WIN
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace
 {
+// Tiền tố script trợ giúp ghi vào marker khi KHÔNG khởi chạy nổi trình cài đặt (khác với chạy rồi trả lỗi).
+const char* const kLaunchFailedPrefix = "LAUNCH_FAILED:";
+
 // AppId trong installer/OneForAll.iss + hậu tố "_is1" mà Inno Setup luôn thêm cho khóa gỡ cài đặt.
 const char* const kInnoUninstallSubKey =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{C82B22A6-50DC-4B99-A2A4-056B0A66BE55}_is1";
@@ -89,6 +93,14 @@ QString UpdateInstaller::consumePreviousUpdateFailure()
     if (f.open(QIODevice::ReadOnly | QIODevice::Text))
         reason = QString::fromUtf8(f.readAll()).trimmed();
     f.remove(); // không báo lặp lại mãi ở các lần mở sau - chỉ báo đúng một lần cho lần thất bại này
+    if (reason.startsWith(QLatin1String(kLaunchFailedPrefix)))
+    {
+        QString text = QStringLiteral("Windows không cho chạy trình cài đặt: ") +
+                       reason.mid(int(qstrlen(kLaunchFailedPrefix))).trimmed();
+        if (UpdateInstallerInternal::smartAppControlEnforced())
+            text += QStringLiteral("\n\nMáy đang bật Smart App Control, lớp này chặn tệp cài đặt chưa có chữ ký số.");
+        return text;
+    }
     return reason.isEmpty() ? QStringLiteral("Không rõ lý do - xem %TEMP%\\OneForAll_Update\\update_helper.log")
                             : reason;
 }
@@ -103,6 +115,7 @@ void UpdateInstaller::downloadAndInstall(const UpdateInfo& info)
         return;
     }
     m_kind = detectInstallKind();
+    m_unlaunchedPath.clear();
 
     QString url = info.downloadUrl;
     QString fileName = "OneForAll_Setup.exe";
@@ -192,10 +205,14 @@ void UpdateInstaller::onDownloadFinished(bool success)
     {
         // Không phải bản đã cài: mở trình cài đặt ở chế độ tương tác bình thường để người dùng tự chọn
         // nơi cài - không âm thầm cài vào vị trí mặc định rồi mở lại bản portable cũ.
-        if (!QProcess::startDetached(m_installerPath, {}))
+        const unsigned long error = UpdateInstallerInternal::launchInstaller(m_installerPath);
+        if (error != 0)
         {
-            Logger::instance().warning("Update", "Không khởi chạy được trình cài đặt: " + m_installerPath);
-            emit downloadFailed("Không khởi chạy được trình cài đặt.");
+            Logger::instance().warning("Update", QString("Không khởi chạy được trình cài đặt (lỗi Windows %1): %2")
+                                                     .arg(error)
+                                                     .arg(m_installerPath));
+            m_unlaunchedPath = m_installerPath;
+            emit downloadFailed(UpdateInstallerInternal::launchErrorMessage(error, m_installerPath));
             return;
         }
         emit aboutToRestart();
@@ -300,7 +317,7 @@ QString buildHelperScript(UpdateInstaller::InstallKind kind, const QString& inst
         // msiexec nhận đường dẫn gói trong dấu nháy KÉP của chính nó; /qn: không giao diện; /norestart:
         // không tự khởi động lại MÁY. MajorUpgrade trong Product.wxs tự gỡ bản cũ.
         const QString msiNative = QDir::toNativeSeparators(installerPath);
-        runInstallerLine = QString("  $p = Start-Process -FilePath %1 -ArgumentList @('/i', %2, '/qn', '/norestart') -Wait -PassThru\n")
+        runInstallerLine = QString("  $p = Start-Process -FilePath %1 -ArgumentList @('/i', %2, '/qn', '/norestart') -Wait -PassThru -ErrorAction Stop\n")
                                .arg(q(AppPaths::systemExecutable("msiexec.exe")),
                                     "'\"" + PowerShellRunner::quoteLiteral(msiNative) + "\"'");
     }
@@ -310,15 +327,23 @@ QString buildHelperScript(UpdateInstaller::InstallKind kind, const QString& inst
         // tự khởi động lại MÁY. /CLOSEAPPLICATIONS: nhờ Restart Manager đóng một bản sao KHÁC của ứng
         // dụng (nếu người dùng mở nhiều cửa sổ) đang giữ tệp - xem vòng chờ ở trên, đây chỉ còn là lớp
         // dự phòng cho trường hợp bản sao khác thoát đúng lúc giữa vòng chờ và lúc chạy installer.
-        runInstallerLine = QString("  $p = Start-Process -FilePath %1 -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS') -Wait -PassThru\n")
+        runInstallerLine = QString("  $p = Start-Process -FilePath %1 -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CLOSEAPPLICATIONS') -Wait -PassThru -ErrorAction Stop\n")
                                .arg(q(installerPath));
     }
 
     // Thử lại tối đa 5 lần nếu trình cài đặt báo lỗi: dự phòng phần dư của race AppMutex/bản sao khác dù
     // đã chờ ở trên (vd bản sao khác thoát ĐÚNG lúc Setup đang kiểm tra), không tốn kém vì Setup tự hủy ở
     // bước khởi tạo gần như ngay lập tức khi gặp lỗi này - không chạm vào hệ thống.
+    script += "$launchError = $null\n";
     script += "for ($i = 1; $i -le 5; $i++) {\n";
+    // Start-Process bị Windows từ chối (vd Smart App Control) không có $p/ExitCode nào - giữ lại lý do thật.
+    script += "  try {\n";
     script += runInstallerLine;
+    script += "  } catch {\n";
+    script += "    $launchError = $_.Exception.Message\n";
+    script += "    Log \"Khong khoi chay duoc trinh cai dat: $launchError\"\n";
+    script += "    break\n";
+    script += "  }\n";
     script += "  if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) { break }\n";
     script += "  Log \"Lan $i that bai, ExitCode=$($p.ExitCode) - thu lai...\"\n";
     script += "  Start-Sleep -Milliseconds 1500\n";
@@ -329,7 +354,10 @@ QString buildHelperScript(UpdateInstaller::InstallKind kind, const QString& inst
     // dụng tự đọc. UAC bị hủy (installer cần quyền cao hơn hiện có mà không ai bấm "Yes" kịp vì script
     // chạy ẩn) trả ERROR_CANCELLED (1223) - trường hợp hay gặp nhất nếu còn tái diễn.
     script += "Log \"Trinh cai dat ket thuc, ExitCode=$($p.ExitCode)\"\n";
-    script += "if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {\n";
+    script += "if ($launchError) {\n";
+    script += QString("  Set-Content -Path $markerPath -Encoding UTF8 -Value \"%1 $launchError\"\n")
+                  .arg(QLatin1String(kLaunchFailedPrefix));
+    script += "} elseif ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {\n";
     script += "  Log 'CAI DAT THAT BAI - ghi marker loi'\n";
     script += "  Set-Content -Path $markerPath -Value \"ExitCode=$($p.ExitCode)\" -ErrorAction SilentlyContinue\n";
     script += "} else {\n";
@@ -344,6 +372,65 @@ QString buildHelperScript(UpdateInstaller::InstallKind kind, const QString& inst
     script += QString("Start-Process -FilePath %1 -WorkingDirectory %2\n").arg(q(appExePath), q(appDir));
     script += "Log 'Hoan tat.'\n";
     return script;
+}
+
+// Smart App Control đang ở chế độ chặn (1 = On, 2 = chỉ đánh giá, 0 = Off).
+bool smartAppControlEnforced()
+{
+    const QSettings policy("HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\CI\\Policy",
+                           QSettings::NativeFormat);
+    return policy.value("VerifiedAndReputablePolicyState").toInt() == 1;
+}
+
+unsigned long launchInstaller(const QString& path)
+{
+#ifdef Q_OS_WIN
+    const std::wstring file = QDir::toNativeSeparators(path).toStdWString();
+    std::wstring commandLine = L"\"" + file + L"\""; // CreateProcessW đòi bộ đệm ghi được
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (CreateProcessW(file.c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
+                       &process))
+    {
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        return 0;
+    }
+    const DWORD error = GetLastError();
+    if (error != ERROR_ELEVATION_REQUIRED)
+        return error;
+
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = L"runas";
+    info.lpFile = file.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&info) ? 0 : GetLastError();
+#else
+    return QProcess::startDetached(path, {}) ? 0 : 1;
+#endif
+}
+
+QString launchErrorMessage(unsigned long error, const QString& installerPath)
+{
+    const QString path = QDir::toNativeSeparators(installerPath);
+    // 4551 = ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (Smart App Control/WDAC), 1260 = AppLocker/SRP.
+    if (error == 4551 || error == 1260)
+        return QStringLiteral(
+                   "Windows đã chặn trình cài đặt bản mới (Smart App Control hoặc chính sách kiểm soát ứng dụng) "
+                   "vì tệp chưa có chữ ký số. Ứng dụng không thể vượt qua lớp chặn này - bạn vẫn dùng tiếp được "
+                   "bản hiện tại.\n\nNếu vẫn muốn cài: mở Windows Security → App & browser control → Smart App "
+                   "Control settings, chọn Off rồi chạy tệp:\n%1\n\nLưu ý: tắt Smart App Control làm máy bớt một "
+                   "lớp bảo vệ, và tuỳ bản Windows có thể không bật lại được.")
+            .arg(path);
+    // 1223 = người dùng bấm "No" ở hộp thoại UAC.
+    if (error == 1223)
+        return QStringLiteral("Bạn đã từ chối quyền quản trị nên chưa cài bản mới. Tệp cài đặt:\n%1").arg(path);
+    return QStringLiteral("Không khởi chạy được trình cài đặt (lỗi Windows %1: %2)\n\nTệp cài đặt:\n%3")
+        .arg(error)
+        .arg(qt_error_string(int(error)).trimmed(), path);
 }
 
 QString sha256OfFile(const QString& path)

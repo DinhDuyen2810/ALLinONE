@@ -254,6 +254,12 @@ int main(int argc, char** argv)
         // Thử lại tối đa 5 lần nếu trình cài đặt báo lỗi - dự phòng phần dư của race dù đã chờ ở trên.
         CHECK(exe.contains("for ($i = 1; $i -le 5; $i++)"));
         CHECK(exe.indexOf("for (") < exe.indexOf("VERYSILENT")); // vòng thử lại BAO quanh lệnh chạy installer
+
+        // v1.38.1: Start-Process bị Windows từ chối phải được bắt và ghi lý do, không để "ExitCode=" rỗng.
+        CHECK(exe.contains("-PassThru -ErrorAction Stop"));
+        CHECK(msi.contains("-PassThru -ErrorAction Stop"));
+        CHECK(exe.contains("$launchError = $_.Exception.Message"));
+        CHECK(exe.contains("LAUNCH_FAILED: $launchError"));
     }
 
     // ---- quoteLiteral: nhân đôi cả ' ASCII lẫn 4 biến thể Unicode mà PowerShell coi là dấu nháy đơn ----
@@ -297,6 +303,35 @@ int main(int argc, char** argv)
         CHECK(UpdateInstaller::consumePreviousUpdateFailure() == "ExitCode=1223");
         CHECK(!QFile::exists(markerPath)); // đã bị xóa - không báo lặp lại mãi ở các lần gọi sau
         CHECK(UpdateInstaller::consumePreviousUpdateFailure().isEmpty());
+
+        // Marker "không khởi chạy được" (Set-Content -Encoding UTF8 của PowerShell 5.1 có BOM).
+        QFile g(markerPath);
+        CHECK(g.open(QIODevice::WriteOnly));
+        g.write("\xEF\xBB\xBFLAUNCH_FAILED: blocked by policy\r\n");
+        g.close();
+        const QString reason = UpdateInstaller::consumePreviousUpdateFailure();
+        CHECK(reason.contains("blocked by policy"));
+        CHECK(!reason.contains("LAUNCH_FAILED"));
+    }
+
+    // ---- launchInstaller / launchErrorMessage: phân biệt "bị Windows chặn" với lỗi khác ----
+    {
+        using UpdateInstallerInternal::launchErrorMessage;
+        using UpdateInstallerInternal::launchInstaller;
+        // Gọi THẬT trên tệp không tồn tại và tệp không phải chương trình - không chạy gì cả.
+        CHECK(launchInstaller(dataDir.filePath("khong-ton-tai.exe")) == 2); // ERROR_FILE_NOT_FOUND
+        QFile junk(dataDir.filePath("rac.exe"));
+        CHECK(junk.open(QIODevice::WriteOnly));
+        junk.write("khong phai exe");
+        junk.close();
+        CHECK(launchInstaller(junk.fileName()) != 0);
+
+        const QString blocked = launchErrorMessage(4551, "C:/T/OneForAll_Setup.exe");
+        CHECK(blocked.contains("Smart App Control"));
+        CHECK(blocked.contains(R"(C:\T\OneForAll_Setup.exe)"));
+        CHECK(launchErrorMessage(1260, "C:/s.exe").contains("Smart App Control"));
+        CHECK(launchErrorMessage(1223, "C:/s.exe").contains("quyền quản trị"));
+        CHECK(launchErrorMessage(2, "C:/s.exe").contains("lỗi Windows 2"));
     }
 
     // ---- Bản Microsoft Store (gói MSIX, mục 4zzi): không hỏi GitHub, không bao giờ tải/chạy trình cài đặt ----

@@ -41,6 +41,10 @@ public:
 
     static InstallKind detectInstallKind();
 
+    /// Đường dẫn trình cài đặt đã tải mà Windows KHÔNG cho chạy ở lần downloadAndInstall vừa rồi (rỗng nếu
+    /// không phải lỗi đó) - để giao diện mở đúng thư mục cho người dùng.
+    QString unlaunchedInstallerPath() const { return m_unlaunchedPath; }
+
     /// Đọc + XÓA dấu vết lỗi của LẦN CẬP NHẬT TRƯỚC (nếu tiến trình trợ giúp chạy xong nhưng trình cài đặt
     /// thất bại sau khi đã tải xong thành công - xem buildHelperScript) - trả về chuỗi rỗng nếu không có
     /// gì (lần mở trước không cập nhật, hoặc cập nhật thành công). Gọi MỘT LẦN lúc khởi động (trước đây
@@ -62,6 +66,7 @@ private:
     FileDownloader* m_downloader{nullptr};
     QString m_installerPath;
     QString m_expectedSha256;
+    QString m_unlaunchedPath;
     InstallKind m_kind{InstallKind::Portable};
 };
 
@@ -81,6 +86,16 @@ UpdateInstaller::InstallKind classifyInstall(bool msiMarkerPresent, bool innoKey
 /// qua PowerShellRunner::quoteLiteral.
 QString buildHelperScript(UpdateInstaller::InstallKind kind, const QString& installerPath,
                           const QString& appExePath, qint64 appPid);
+
+/// Chạy trình cài đặt tách rời bằng CreateProcessW (xin UAC nếu tệp đòi quyền cao). Trả 0 nếu đã chạy,
+/// ngược lại là mã lỗi Win32 - QProcess chỉ cho chuỗi lỗi nên không phân biệt được "bị Windows chặn".
+unsigned long launchInstaller(const QString& path);
+
+/// Smart App Control đang chặn (đọc registry) - dùng để báo TRƯỚC khi tải trình cài đặt chưa ký số.
+bool smartAppControlEnforced();
+
+/// Lời giải thích cho người dùng khi launchInstaller trả về `error` khác 0.
+QString launchErrorMessage(unsigned long error, const QString& installerPath);
 
 /// SHA-256 (hex thường) của một tệp, rỗng nếu không đọc được.
 QString sha256OfFile(const QString& path);
